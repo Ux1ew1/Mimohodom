@@ -7,6 +7,8 @@ use mimo_core::{app::App, store::SaveInput, sync::{pairing, server}};
 use std::io::BufRead;
 
 fn main() {
+    use sha2::{Digest, Sha256};
+    let hash = |s: &str| format!("{:x}", Sha256::digest(s.as_bytes()));
     let dir = std::env::args().nth(1).expect("укажите папку данных");
     let _ = std::fs::remove_dir_all(&dir);
     let app = App::open_memory(std::path::Path::new(&dir)).unwrap();
@@ -17,6 +19,12 @@ fn main() {
         st.save_note(&SaveInput { id: None, title: "".into(), body: "Купить молоко и хлеб".into(), reminder: 0, repeat: 0, lead: -1, images: None, folder: None }).unwrap();
         // Стопка: «Итог» поверх «Отчёта»; чат с ссылкой на заметку и картинкой.
         let top = st.save_note(&SaveInput { id: None, title: "Итог".into(), body: "итог по отчёту".into(), reminder: 0, repeat: 0, lead: -1, images: None, folder: None }).unwrap();
+        st.conn.execute("UPDATE agent_memory_state SET enabled=1 WHERE id=1", []).unwrap();
+        st.conn.execute("INSERT INTO agent_memory(uid,category,source_kind,source,version,text,stamp,deleted)
+            VALUES(?1,'project','note',?2,?3,?4,5,0)", rusqlite::params![
+                hash("итог по отчёту"), top.uid,
+                hash(&format!("{}\n{}\n{}", top.updated, top.title, top.body)), top.body
+            ]).unwrap();
         let src = st.notes("", None).unwrap().into_iter().find(|n| n.title == "Отчёт").unwrap();
         st.conn.execute("INSERT INTO note_groups(top) VALUES(?1)", rusqlite::params![top.id]).unwrap();
         st.conn.execute("INSERT INTO note_members(note,top) VALUES(?1,?2)", rusqlite::params![src.id, top.id]).unwrap();
@@ -35,6 +43,7 @@ fn main() {
         let line = line.unwrap_or_default();
         match line.trim() {
             "DUMP" => {
+                let memory = mimo_core::api::dispatch(&app, "agent_memory", serde_json::json!({})).unwrap();
                 let st = app.store.lock().unwrap();
                 let notes = st.notes("", None).unwrap();
                 let folders = st.folders().unwrap();
@@ -54,6 +63,7 @@ fn main() {
                     "files": files,
                     "chats": chats,
                     "stacks": stacks,
+                    "memory": memory["facts"],
                 });
                 println!("DUMP {}", out);
             }

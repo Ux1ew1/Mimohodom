@@ -41,6 +41,8 @@ pub struct Record {
     pub ai_checked: bool,
     #[serde(default)]
     pub metadata: String,
+    #[serde(default)]
+    pub trashed: Option<i64>,
     // папка
     #[serde(default)]
     pub name: String,
@@ -95,11 +97,15 @@ impl Record {
                    "name":self.name,"key":self.key,"created":self.created,"auto":self.auto,
                    "incognito":self.incognito})
         } else {
-            json!({"kind":"note","uid":self.uid,"ts":self.ts,"deleted":false,
+            let mut note = json!({"kind":"note","uid":self.uid,"ts":self.ts,"deleted":false,
                    "title":self.title,"body":self.body,"created":self.created,"updated":self.updated,
                    "reminder":self.reminder,"repeat":self.repeat,"lead":self.lead,
                    "images":self.images,"folder":self.folder,"titleAuto":self.title_auto,
-                   "aiChecked":self.ai_checked,"metadata":self.metadata})
+                   "aiChecked":self.ai_checked,"metadata":self.metadata});
+            if let Some(trashed) = self.trashed {
+                note["trashed"] = json!(trashed);
+            }
+            note
         }
     }
 
@@ -148,6 +154,7 @@ fn note_record(store: &Store, n: &Note) -> Result<Record> {
         title_auto: n.title_auto,
         ai_checked: n.ai_checked,
         metadata: n.metadata.clone(),
+        trashed: store.conn.query_row("SELECT trashed FROM notes WHERE id=?1", [n.id], |r| r.get(0))?,
         ..Default::default()
     })
 }
@@ -474,6 +481,9 @@ fn apply_note(store: &Store, peer: &str, sent_seq: i64, r: &Record) -> Result<Ou
             )?;
             row_id = store.conn.last_insert_rowid();
         }
+    }
+    if let Some(trashed) = r.trashed {
+        store.conn.execute("UPDATE notes SET trashed=?1 WHERE id=?2", params![trashed, row_id])?;
     }
     store.fts_put(row_id, &r.title, &r.body, &search)?;
     Ok(if conflict { Outcome::Conflict } else { Outcome::Applied })

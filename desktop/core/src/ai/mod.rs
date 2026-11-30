@@ -6,6 +6,7 @@ pub mod chat;
 pub mod checkin;
 pub mod folders;
 pub mod keys;
+pub(crate) mod memory;
 pub mod polza;
 pub mod review;
 pub mod store;

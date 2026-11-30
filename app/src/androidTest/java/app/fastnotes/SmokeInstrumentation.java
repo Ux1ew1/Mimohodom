@@ -9,6 +9,7 @@ import org.json.JSONArray;
 /** Run on a disposable emulator: creates and removes its own records only. */
 public final class SmokeInstrumentation extends Instrumentation {
   private boolean importOnly, commandOnly, globalSortOnly, updateOnly;
+  private boolean memoryOnly;
 
   @Override
   public void onCreate(Bundle args) {
@@ -17,15 +18,19 @@ public final class SmokeInstrumentation extends Instrumentation {
     commandOnly = "true".equals(args.getString("commandOnly"));
     globalSortOnly = "true".equals(args.getString("globalSortOnly"));
     updateOnly = "true".equals(args.getString("updateOnly"));
+    memoryOnly = "true".equals(args.getString("memoryOnly"));
     start();
   }
 
   @Override
   public void onStart() {
     Bundle result = new Bundle();
-    if (importOnly || commandOnly || globalSortOnly || updateOnly) {
+    if (importOnly || commandOnly || globalSortOnly || updateOnly || memoryOnly) {
       try {
-        if (updateOnly) {
+        if (memoryOnly) {
+          AgentMemoryStorageTest.run(getTargetContext());
+          result.putString("stream", "PASS: Agent memory migration, learning, provenance and deletion\n");
+        } else if (updateOnly) {
           verifyUpdateArchives(getTargetContext());
           result.putString("stream", "PASS: Android APK package, version and signer checks\n");
         } else if (globalSortOnly) {

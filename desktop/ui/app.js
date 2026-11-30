@@ -904,6 +904,7 @@ async function renderSettings() {
   const root = $("#settings"); root.replaceChildren();
   root.append(el("h1", { text: "Настройки" }));
   renderAiSettings(root);
+  await renderAgentMemory(root);
 
   root.append(el("h2", { text: "Синхронизация" }));
   root.append(el("div", { class: "note", text: "Заметки, папки и картинки обмениваются с телефоном и другими компьютерами напрямую по Wi-Fi, без сервера. Устройства должны быть в одной сети." }));
@@ -955,6 +956,49 @@ async function renderSettings() {
   root.append(el("h2", { text: "Горячие клавиши" }), el("div", { class: "keys" }, HOTKEYS.map(([k, t]) => el("div", { class: "key-row" }, el("kbd", { text: k }), el("span", { text: t })))));
   root.append(el("div", { class: "note", style: "margin-top:24px", text: "Мимоходом 0.10.5.7 для компьютера (Android — 0.10.5). Заметки, папки, картинки, чаты и стопки обмениваются с телефоном." }));
 }
+async function renderAgentMemory(root) {
+  const memory = await rpc("agent_memory");
+  const toggle = el("input", { type: "checkbox", onchange: async () => {
+    try {
+      await rpc("agent_memory_enable", { on: toggle.checked });
+    } catch (e) {
+      toggle.checked = !toggle.checked;
+      fail(e);
+    }
+  } });
+  toggle.checked = memory.enabled;
+  root.append(el("h2", { text: "Память Агента" }),
+    el("label", { class: "toggle" }, toggle, "Запоминать сведения между чатами"),
+    el("div", { class: "note", text: "Агент запоминает устойчивые сведения из ваших сообщений и заметок. Подходящие факты используются в запросах к Polza.AI. Память передаётся при обмене, если включена на обоих устройствах." }));
+  const details = el("details", {}, el("summary", { text: "Что запомнил Агент" }));
+  root.append(details);
+  if (!memory.facts.length) {
+    details.append(el("div", { class: "note", text: "Пока нет сохранённых сведений." }));
+  }
+  for (const fact of memory.facts) {
+    details.append(el("div", { class: "peer" },
+      el("div", { class: "grow" }, el("div", { text: fact.text }),
+        el("div", { class: "note", text: fact.source })),
+      el("button", { class: "secondary", text: "Забыть", onclick: async () => {
+        try {
+          if (await confirmBox("Забыть сведения?", fact.text, "Забыть")) {
+            await rpc("agent_memory_forget", { id: fact.id });
+            await renderSettings();
+          }
+        } catch (e) { fail(e); }
+      } })));
+  }
+  details.append(el("button", { class: "danger", text: "Очистить память", onclick: async () => {
+    try {
+      if (await confirmBox("Очистить память Агента?",
+        "Сохранённые сведения будут удалены. Удаления передадутся при обмене.", "Очистить")) {
+        await rpc("agent_memory_clear");
+        await renderSettings();
+      }
+    } catch (e) { fail(e); }
+  } }));
+}
+
 async function renderReminderSettings(root) {
   const get = async (k) => rpc("setting_get", { key: k }).catch(() => null);
   const popup = (await get("reminder.popup")) !== "0", tray = (await get("app.tray")) !== "0", lead = (await get("reminder.lead")) || "0";

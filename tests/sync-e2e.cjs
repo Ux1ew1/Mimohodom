@@ -58,6 +58,8 @@ lines(pc, 'pc', l => {
   need(phoneAnswer.sources.length === 1 && phoneAnswer.sources[0].id === milk.id, 'источник переведён в номер компьютера');
   need(dump.files.includes('phone-chat.jpg'), 'картинка чата телефона загружена на компьютер');
   need(dump.chats.some(c => c.title === 'Про отчёт'), 'чат компьютера цел');
+  need(dump.memory.length === 1 && dump.memory[0].text === 'Записал на ходу',
+    'память телефона получена, забытый факт компьютера удалён');
   const phoneTop = dump.notes.find(n => n.title === 'С телефона');
   need(dump.stacks.length === 1 && dump.stacks[0].top === phoneTop.uid && dump.stacks[0].members.length === 1 && dump.stacks[0].members[0] === milk.uid, 'стопка телефона заменила стопку компьютера');
   need(dump.notes.find(n => n.title === 'С телефона').images[0] === 'phone-img.jpg', 'ссылка на картинку');

@@ -317,6 +317,21 @@ pub fn dispatch(app: &Arc<App>, cmd: &str, args: Value) -> Result<Value> {
         }
         "folder_valid" => Ok(json!(policy::folder_valid(&s(&args, "name")))),
         // ---------- ИИ: ключ и модели ----------
+        "agent_memory" => crate::ai::memory::settings(&app.store.lock().unwrap()),
+        "agent_memory_enable" => {
+            let on = args["on"].as_bool().ok_or_else(|| anyhow!("Не указано состояние памяти"))?;
+            crate::ai::memory::enable(&app.store.lock().unwrap(), on)?;
+            Ok(json!(true))
+        }
+        "agent_memory_forget" => {
+            let id = args["id"].as_str().ok_or_else(|| anyhow!("Не указана запись памяти"))?;
+            crate::ai::memory::forget(&app.store.lock().unwrap(), Some(id))?;
+            Ok(json!(true))
+        }
+        "agent_memory_clear" => {
+            crate::ai::memory::forget(&app.store.lock().unwrap(), None)?;
+            Ok(json!(true))
+        }
         "ai_state" => {
             let cfg = chat::settings(app);
             let state = app.chat.lock().unwrap().clone();

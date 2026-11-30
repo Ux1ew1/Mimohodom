@@ -9223,6 +9223,7 @@ public final class MainActivity extends Activity
     gap(content, 10);
     content.addView(button("Проверить сейчас", false, this::manualAnalysis));
     checkInSettings();
+    agentMemorySettings();
     section("Эксперименты", true);
     Switch motion = toggle("Анимация ответов в ИИ-чате", prefs.getBoolean(CHAT_MOTION, false));
     motion.setOnCheckedChangeListener((v, checked) -> {
@@ -9248,6 +9249,47 @@ public final class MainActivity extends Activity
   }
 
   /** Помощник сам пишет первым и по ситуации расспрашивает о делах и планах. */
+  private void agentMemorySettings() {
+    section("Память Агента", true);
+    AgentMemory memory = new AgentMemory(store);
+    Switch enabled = toggle("Запоминать сведения между чатами", memory.generation() >= 0);
+    enabled.setOnCheckedChangeListener((view, checked) -> memory.enable(checked));
+    content.addView(enabled);
+    secondary(content, "Агент запоминает устойчивые сведения из ваших сообщений и заметок."
+        + " Подходящие факты используются в запросах к Polza.AI. Память передаётся"
+        + " при обмене, если включена на обоих устройствах.");
+    content.addView(quietAction("Что запомнил Агент", this::showAgentMemory));
+  }
+
+  private void showAgentMemory() {
+    AgentMemory memory = new AgentMemory(store);
+    List<AgentMemory.Fact> facts = memory.facts();
+    Ask dialog = new Ask(this).setTitle("Память Агента").setNegativeButton("Закрыть", null)
+        .setNeutralButton("Очистить память", (view, which) ->
+            new Ask(this).setTitle("Очистить память Агента?")
+                .setMessage("Сохранённые сведения будут удалены. Удаления передадутся при обмене.")
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Очистить", (d, w) -> memory.clear()).show());
+    if (facts.isEmpty()) {
+      dialog.setMessage("Пока нет сохранённых сведений.").show();
+      return;
+    }
+    String[] labels = new String[facts.size()];
+    for (int i = 0; i < facts.size(); i++) {
+      AgentMemory.Fact fact = facts.get(i);
+      labels[i] = fact.text() + "\n" + memory.sourceLabel(fact);
+    }
+    dialog.setItems(labels, (view, index) -> {
+      AgentMemory.Fact fact = facts.get(index);
+      new Ask(this).setTitle("Забыть сведения?").setMessage(labels[index])
+          .setNegativeButton("Отмена", null)
+          .setPositiveButton("Забыть", (d, w) -> {
+            memory.forget(fact.uid());
+            showAgentMemory();
+          }).show();
+    }).show();
+  }
+
   private void checkInSettings() {
     section("Вопросы о планах", true);
     Switch ask = toggle("Помощник спрашивает о планах", CheckInJob.enabled(this));

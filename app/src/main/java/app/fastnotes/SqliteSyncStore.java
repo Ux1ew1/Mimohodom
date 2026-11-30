@@ -20,6 +20,22 @@ import org.json.JSONObject;
  * desktop/core/src/sync/engine.rs.
  */
 public final class SqliteSyncStore implements SyncStore {
+  @Override public long memoryGeneration() {
+    return new AgentMemory(store).generation();
+  }
+
+  @Override public long[] memoryProgress(String peer) {
+    return new AgentMemory(store).progress(peer);
+  }
+
+  @Override public MemoryBatch collectMemory(long since) throws JSONException {
+    return new AgentMemory(store).collect(since);
+  }
+
+  @Override public boolean receiveMemory(
+      String peer, long generation, long sent, long received, JSONArray records) {
+    return new AgentMemory(store).receive(peer, generation, sent, received, records);
+  }
   private final Store store;
 
   public SqliteSyncStore(Store store) {

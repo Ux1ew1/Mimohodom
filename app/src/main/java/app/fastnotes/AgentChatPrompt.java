@@ -51,8 +51,12 @@ final class AgentChatPrompt {
   static JSONObject payload(
       JSONObject commandPayload, String query, JSONArray history, JSONObject data, int maxTokens)
       throws JSONException {
+    String system = SYSTEM;
+    if (data.has("agent_memory"))
+      system += " " + AgentMemory.GUIDANCE + " Верни предложения в необязательном массиве memory."
+          + " ID для replace находятся в agent_memory.";
     JSONArray messages = new JSONArray()
-        .put(new JSONObject().put("role", "system").put("content", SYSTEM));
+        .put(new JSONObject().put("role", "system").put("content", system));
     for (int i = 0; i < history.length(); i++) messages.put(history.getJSONObject(i));
     messages.put(new JSONObject().put("role", "user").put("content", query + DATA + data));
     commandPayload.put("messages", messages);

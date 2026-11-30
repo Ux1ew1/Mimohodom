@@ -343,6 +343,18 @@ impl Store {
             )?;
             tx.commit()?;
         }
+        if version < 6 {
+            let tx = self.conn.unchecked_transaction()?;
+            let has_trash = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('notes') WHERE name='trashed')",
+                [], |row| row.get::<_, bool>(0))?;
+            if !has_trash {
+                self.conn.execute_batch("ALTER TABLE notes ADD COLUMN trashed INTEGER;")?;
+            }
+            self.conn.execute_batch(crate::ai::memory::SCHEMA)?;
+            self.conn.execute_batch("PRAGMA user_version=6;")?;
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -651,12 +663,15 @@ impl Store {
     /// Заметки-кандидаты для ответа ИИ (порт `Store.candidates`).
     pub fn candidates(&self, query: &str, now: i64) -> Result<Vec<Note>> {
         let mut result = self.notes(query, None)?;
-        let incognito = self.incognito_folders()?;
-        result.retain(|n| !incognito.contains(&n.folder));
+        let mut blocked = self.conn.prepare("SELECT id FROM notes WHERE trashed<>0
+            OR folder IN (SELECT id FROM folders WHERE incognito=1)")?;
+        let blocked = blocked.query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<std::collections::HashSet<i64>>>()?;
+        result.retain(|n| !blocked.contains(&n.id));
         let mut ids: std::collections::HashSet<i64> = result.iter().map(|n| n.id).collect();
         let q = policy::normalize(query);
         if q.contains("ближайш") || q.contains("напомин") || q.contains("сегодня") || q.contains("завтра") {
-            let mut st = self.conn.prepare(&format!("SELECT {} FROM notes WHERE reminder>=?1 AND folder NOT IN (SELECT id FROM folders WHERE incognito=1) ORDER BY reminder LIMIT 16", NOTE_COLS))?;
+            let mut st = self.conn.prepare(&format!("SELECT {} FROM notes WHERE reminder>=?1 AND coalesce(trashed,0)=0 AND folder NOT IN (SELECT id FROM folders WHERE incognito=1) ORDER BY reminder LIMIT 16", NOTE_COLS))?;
             for n in st.query_map(params![now], read_note)? {
                 let n = n?;
                 if ids.insert(n.id) {
@@ -665,7 +680,7 @@ impl Store {
             }
         }
         if result.is_empty() {
-            let mut st = self.conn.prepare(&format!("SELECT {} FROM notes WHERE folder NOT IN (SELECT id FROM folders WHERE incognito=1) ORDER BY updated DESC LIMIT 24", NOTE_COLS))?;
+            let mut st = self.conn.prepare(&format!("SELECT {} FROM notes WHERE coalesce(trashed,0)=0 AND folder NOT IN (SELECT id FROM folders WHERE incognito=1) ORDER BY updated DESC LIMIT 24", NOTE_COLS))?;
             for n in st.query_map([], read_note)? {
                 result.push(n?);
             }
@@ -673,16 +688,10 @@ impl Store {
         Ok(result)
     }
 
-    fn incognito_folders(&self) -> Result<std::collections::HashSet<i64>> {
-        let mut stmt = self.conn.prepare("SELECT id FROM folders WHERE incognito=1")?;
-        let rows = stmt.query_map([], |row| row.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
     pub fn ai_allowed(&self, note: i64) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM notes n LEFT JOIN folders f ON n.folder=f.id
-               WHERE n.id=?1 AND coalesce(f.incognito,0)=0)",
+               WHERE n.id=?1 AND coalesce(n.trashed,0)=0 AND coalesce(f.incognito,0)=0)",
             params![note], |row| row.get(0),
         )?)
     }
@@ -1199,7 +1208,7 @@ mod tests {
         assert!(seqs.iter().all(|q| *q > seq_before));
         assert_eq!(s.current_seq().unwrap(), *seqs.iter().max().unwrap());
         let version: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         // новая строка после миграции нумеруется триггером
         let c = s.new_chat("Новый").unwrap();
         let (uid, seq): (String, i64) = s.conn.query_row("SELECT uid,sync_seq FROM chats WHERE id=?1", params![c], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();

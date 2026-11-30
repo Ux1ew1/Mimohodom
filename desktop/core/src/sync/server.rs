@@ -187,6 +187,7 @@ fn handle(app: Arc<App>, mut req: tiny_http::Request) {
     let out: Result<Vec<u8>> = match url.as_str() {
         "/v1/incognito" => Ok(b"{}".to_vec()),
         "/v1/sync" => handle_sync(&app, &device, &v),
+        "/v1/agent-memory" => handle_memory(&app, &v),
         "/v1/blob/get" => handle_blob_get(&app, &v),
         "/v1/blob/put" => handle_blob_put(&app, &v),
         _ => return respond(req, 404, vec![]),
@@ -196,6 +197,23 @@ fn handle(app: Arc<App>, mut req: tiny_http::Request) {
         Ok(bytes) => respond(req, 200, crypto::seal(&key, &response_aad(&device), &bytes)),
         Err(_) => respond(req, 500, vec![]),
     }
+}
+
+fn handle_memory(app: &App, request: &Value) -> Result<Vec<u8>> {
+    use crate::ai::memory;
+    let store = app.store.lock().unwrap();
+    let enabled = memory::generation(&store)? >= 0;
+    if !enabled || request["probe"] == true {
+        return Ok(serde_json::to_vec(&json!({"enabled": enabled}))?);
+    }
+    let tx = store.conn.unchecked_transaction()?;
+    if let Some(records) = request["records"].as_array() {
+        memory::apply(&store, records)?;
+    }
+    let since = request["since"].as_i64().unwrap_or(0).max(0);
+    let (records, next, more) = memory::collect(&store, since)?;
+    tx.commit()?;
+    Ok(serde_json::to_vec(&json!({"enabled": true, "records": records, "next": next, "more": more}))?)
 }
 
 /// Находит ключ: известный узел или ожидающий код. Для нового узла возвращает заготовку.

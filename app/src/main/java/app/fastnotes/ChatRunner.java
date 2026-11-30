@@ -93,6 +93,7 @@ public final class ChatRunner {
             String stored = ChatImages.attach(query, ImageList.parse(image));
             String currentContent = stored;
             boolean fresh = !image.isEmpty();
+            long messageId;
             if (history.length() > 0) {
               JSONObject last = history.getJSONObject(history.length() - 1);
               String lastBody = last.getString("content");
@@ -101,9 +102,10 @@ public final class ChatRunner {
                   && (lastBody.equals(stored)
                       || (!fresh && ChatImages.split(lastBody).text.equals(query)))) {
                 currentContent = lastBody;
+                messageId = last.getLong("id");
                 history.remove(history.length() - 1);
-              } else store.message(chat, "user", stored, new JSONArray());
-            } else store.message(chat, "user", stored, new JSONArray());
+              } else messageId = store.message(chat, "user", stored, new JSONArray());
+            } else messageId = store.message(chat, "user", stored, new JSONArray());
             var settings = app.getSharedPreferences("settings", 0);
             // Картинки теперь принадлежат чату (записаны в сообщении), черновик вложения не нужен.
             if (fresh && image.equals(settings.getString("chatImage." + chat, "")))
@@ -135,6 +137,7 @@ public final class ChatRunner {
                 !current.isEmpty() && (query.equals(NOTE_QUERY) || Polza.wantsNote(query));
             String visionModel = imageModel.trim().isEmpty() ? model : imageModel.trim();
             Polza.Answer answer;
+            AgentMemory.Session memory = null;
             long created = 0;
             boolean batchRequest = !checkin && chatImages.isEmpty() && query.startsWith(ReminderBatch.REQUEST);
             ReminderBatch.Result schedule = batchRequest
@@ -174,8 +177,9 @@ public final class ChatRunner {
               answer = duplicatesReply(store, query, System.currentTimeMillis());
             } else if (!batchRequest && !local && current.isEmpty()
                 && (chatImages.isEmpty() || planNote > 0)) {
+              if (chatImages.isEmpty()) memory = new AgentMemory(store).new Session(messageId, query);
               answer = agentReply(store, model, query, history, planNote, maxTokens,
-                  payload -> store.complete(key, payload));
+                  payload -> store.complete(key, payload), memory);
             } else {
               // Диалог, начатый помощником: он продолжает расспрашивать по ситуации.
               String guidance = checkin ? CheckIn.followUp(local) : "";
@@ -252,6 +256,7 @@ public final class ChatRunner {
               String memoBody = "", memoTitle = "", memoRef = "";
               store.getWritableDatabase().beginTransaction();
               try {
+                if (memory != null) memory.addProvenance(store, answer.sources);
                 for (int i = 0; i < answer.metadataUpdates.length(); i++) {
                   JSONObject update = answer.metadataUpdates.getJSONObject(i);
                   store.applyMetadata(
@@ -322,6 +327,7 @@ public final class ChatRunner {
                     answer.sources,
                     // Предложение создать напоминания по датам хранится там же, где черновик.
                     answer.reminders != null ? answer.reminders : answer.draft);
+                if (memory != null) memory.save();
                 if (memoNote > 0) {
                   List<String> bodies = new ArrayList<>();
                   for (int i = 0; i < history.length(); i++)
@@ -378,6 +384,11 @@ public final class ChatRunner {
 
   static Polza.Answer agentReply(Store store, String model, String query, JSONArray history,
       long linked, int maxTokens, AgentCompletion completion) throws Exception {
+    return agentReply(store, model, query, history, linked, maxTokens, completion, null);
+  }
+
+  static Polza.Answer agentReply(Store store, String model, String query, JSONArray history,
+      long linked, int maxTokens, AgentCompletion completion, AgentMemory.Session memory) throws Exception {
     long now = System.currentTimeMillis();
     java.time.ZoneId zone = java.time.ZoneId.systemDefault();
     if (CommandAnalysis.wantsDuplicates(query)) return duplicatesReply(store, query, now);
@@ -448,6 +459,8 @@ public final class ChatRunner {
       }
     }
     if (!requested.isEmpty()) data.put("selected_sources", new JSONArray(requested));
+    if (memory != null && memory.active())
+      data.put("agent_memory", memory.prepare(topic.toString(), rows));
     JSONArray turns = new JSONArray();
     for (int i = Math.max(0, history.length() - 10); i < history.length(); i++) {
       JSONObject turn = history.getJSONObject(i);
@@ -478,6 +491,7 @@ public final class ChatRunner {
           e);
     }
     JSONObject structured = reply.structured;
+    if (memory != null && !truncated) memory.proposals(structured.optJSONArray("memory"));
     Polza.Answer answer = new Polza.Answer();
     answer.sources = new JSONArray();
     java.util.Set<Long> provenance = new java.util.HashSet<>();

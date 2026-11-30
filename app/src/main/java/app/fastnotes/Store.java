@@ -23,7 +23,7 @@ public final class Store extends SQLiteOpenHelper implements Polza.Memory {
   }
 
   private Store(Context context, String name, boolean local) {
-    super(context, name, null, 22);
+    super(context, name, null, 24);
     appContext = context.getApplicationContext();
     this.local = local;
     setWriteAheadLoggingEnabled(true);
@@ -89,6 +89,7 @@ public final class Store extends SQLiteOpenHelper implements Polza.Memory {
     addSuggestionTimes(db);
     addAttention(db);
     addIncognito(db);
+    AgentMemory.create(db);
   }
 
   @Override
@@ -132,6 +133,7 @@ public final class Store extends SQLiteOpenHelper implements Polza.Memory {
       db.execSQL("UPDATE sync_meta SET seq=max(seq,(SELECT coalesce(max(sync_seq),0) FROM chats)),"
           + " hlc=max(hlc,(SELECT coalesce(max(sync_ts),0) FROM chats)) WHERE id=1");
     }
+    if (oldV < 24) AgentMemory.create(db);
   }
 
   /**

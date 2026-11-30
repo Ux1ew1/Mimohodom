@@ -20,6 +20,9 @@ public final class SyncE2ETest {
     long hlc = 1, seq;
     final Map<String, Entry> entries = new LinkedHashMap<>();
     final Map<String, Peer> peers = new LinkedHashMap<>();
+    final Map<String, org.json.JSONObject> memory = new LinkedHashMap<>();
+    org.json.JSONArray memoryToSend = new org.json.JSONArray();
+    long memorySent, memoryGot;
 
     Memory(String device) {
       this.device = device;
@@ -32,6 +35,22 @@ public final class SyncE2ETest {
     @Override public void savePeer(Peer p) { peers.put(p.device, p); }
     @Override public void deletePeer(String d) { peers.remove(d); }
     @Override public void setHosts(String d, List<String> hosts) { peers.get(d).hosts = new ArrayList<>(hosts); }
+    @Override public long memoryGeneration() { return 0; }
+    @Override public long[] memoryProgress(String peer) { return new long[] {memorySent, memoryGot}; }
+    @Override public MemoryBatch collectMemory(long since) {
+      return new MemoryBatch(memoryToSend, since + memoryToSend.length(), false);
+    }
+    @Override public boolean receiveMemory(String peer, long generation, long sent, long received,
+        org.json.JSONArray records) {
+      memorySent = sent;
+      memoryGot = received;
+      memoryToSend = new org.json.JSONArray();
+      for (int i = 0; i < records.length(); i++) {
+        org.json.JSONObject fact = records.optJSONObject(i);
+        memory.put(fact.optString("uid"), fact);
+      }
+      return true;
+    }
 
     @Override
     public void progress(String d, long sent, long got, long when) {
@@ -190,6 +209,11 @@ public final class SyncE2ETest {
     System.out.println("  ok: " + name);
   }
 
+  private static String sha(String value) throws Exception {
+    return SyncCrypto.hex(java.security.MessageDigest.getInstance("SHA-256")
+        .digest(value.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+  }
+
   private static void refresh(Memory phone, MemFiles files) {
     files.referenced.clear();
     for (SyncRecord r : phone.live(false)) files.referenced.addAll(r.images);
@@ -213,6 +237,9 @@ public final class SyncE2ETest {
 
     // Первый обмен: телефон получает заметки, папку и картинку компьютера.
     SyncClient.Report r1 = client.sync(code.device);
+    String pcFact = sha("итог по отчёту");
+    check(phone.memory.containsKey(pcFact)
+        && phone.memory.get(pcFact).getString("text").equals("итог по отчёту"), "факт памяти с компьютера");
     refresh(phone, files);
     for (int i = 0; i < 1; i++) {
       // картинки скачиваются после слияния: второй проход, как в приложении (missing() вычисляется заново)
@@ -250,7 +277,12 @@ public final class SyncE2ETest {
 
     // Локальные изменения телефона: новая заметка с картинкой, правка, удаление.
     files.files.put("phone-img.jpg", new byte[] {(byte) 0xFF, (byte) 0xD8, 9, 9, (byte) 0xFF, (byte) 0xD9});
-    phone.localNote("С телефона", "Записал на ходу", "phone-img.jpg");
+    String phoneNote = phone.localNote("С телефона", "Записал на ходу", "phone-img.jpg");
+    SyncRecord source = phone.entries.get("note:" + phoneNote).rec;
+    phone.memoryToSend.put(new org.json.JSONObject().put("uid", sha("записал на ходу"))
+        .put("category", "rule").put("kind", "note").put("source", phoneNote)
+        .put("version", sha(source.updated + "\n" + source.title + "\n" + source.body))
+        .put("text", source.body).put("stamp", 10).put("deleted", false));
     phone.localEdit("Покупки", "не нужен");
     phone.localEdit("Купить молоко и хлеб", "Купить молоко, хлеб и сыр");
     // Чат телефона со ссылкой на заметку, картинкой и стопкой; стопка компьютера разбирается.
@@ -269,8 +301,12 @@ public final class SyncE2ETest {
     for (SyncRecord n : phone.live(false)) if (n.title.equals("Новая с ПК")) hasPcNote = true;
     check(hasPcNote, "заметка с компьютера пришла");
     System.out.println("PHASE2 sent=" + r2.sent + " received=" + r2.received);
+    phone.memoryToSend.put(new org.json.JSONObject().put("uid", pcFact).put("stamp", 11)
+        .put("category", "").put("kind", "").put("source", "").put("version", "")
+        .put("text", "").put("deleted", true));
     // Повторный обмен без изменений ничего не передаёт.
     SyncClient.Report r3 = client.sync(code.device);
+    check(phone.memory.get(pcFact).optBoolean("deleted"), "отметка удаления памяти подтверждена");
     check(r3.sent == 0 && r3.received == 0, "повтор без изменений: sent=" + r3.sent + " received=" + r3.received);
     // Сопряжение с неверным секретом отвергается.
     Memory stranger = new Memory(SyncCrypto.randomHex(16));
