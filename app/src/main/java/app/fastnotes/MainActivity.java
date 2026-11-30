@@ -26,6 +26,9 @@ import org.json.*;
 
 public final class MainActivity extends Activity
     implements ChatRunner.Listener, ImageRunner.Listener, VideoRunner.Listener, DayDigestRunner.Listener {
+  // Accessed on the main thread. Imports can outlive the Activity that started them.
+  private static final Set<Long> chatImageImports = new HashSet<>();
+
   /** Белый для текста и значков на цветной заливке: одинаковый в обеих темах. */
   private static final int WHITE = 0xFFFFFFFF;
   private static final int NOTE_BODY_LIMIT = 100000;
@@ -5470,6 +5473,7 @@ public final class MainActivity extends Activity
                     .setPositiveButton(
                         "Удалить",
                         (d, w) -> {
+                          if (!chatImagesReady(id)) return;
                           Set<String> chatPictures = new HashSet<>();
                           for (String body : chatBodies(id))
                             chatPictures.addAll(ChatImages.split(body).images);
@@ -6847,6 +6851,11 @@ public final class MainActivity extends Activity
         if (clipboard != null)
           clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Сообщение", message));
       } else {
+        if (!chatImagesReady(chat)) return;
+        if (ChatRunner.running != 0 && ChatRunner.running == chat) {
+          toast("Дождитесь завершения ответа");
+          return;
+        }
         prefs.edit().putString("chatImage." + chat, ImageList.join(images)).apply();
         chatInput.setText(message);
         stash();
@@ -6888,6 +6897,7 @@ public final class MainActivity extends Activity
   }
 
   private void send() {
+    if (!chatImagesReady(chat)) return;
     String query = chatInput.getText().toString().trim();
     boolean planning = chat > 0 && ChatOrigin.PLAN.equals(store.chatOrigin(chat));
     String image = planning ? "" : prefs.getString("chatImage." + chat, "");
@@ -7115,6 +7125,7 @@ public final class MainActivity extends Activity
   }
 
   private void removeChatImage(String name, long chatId) {
+    if (!chatImagesReady(chatId)) return;
     if (ChatRunner.running != 0 && ChatRunner.running == chatId) {
       toast("Дождитесь завершения ответа");
       return;
@@ -7130,6 +7141,7 @@ public final class MainActivity extends Activity
   }
 
   private void editChatImage(String name, long chatId) {
+    if (!chatImagesReady(chatId)) return;
     if (ChatRunner.running != 0) {
       toast("Дождитесь завершения ответа");
       return;
@@ -7367,6 +7379,7 @@ public final class MainActivity extends Activity
   }
 
   private void pickImage(boolean forChat) {
+    if (forChat && !chatImagesReady(chat)) return;
     if ((forChat && ChatRunner.running != 0) || ImageRunner.running) {
       toast("Дождитесь завершения анализа");
       return;
@@ -9758,17 +9771,24 @@ public final class MainActivity extends Activity
     }
   }
 
+  private boolean chatImagesReady(long chatId) {
+    if (!chatImageImports.contains(chatId)) return true;
+    toast("Дождитесь подготовки изображений");
+    return false;
+  }
+
   /**
    * Сжимает выбранные или снятые картинки и прикрепляет их к заметке или новому сообщению чата.
    * Лишние сверх лимита пропускаются, об этом сообщается одним уведомлением.
    */
   private void attachImages(
       List<Uri> uris, String targetPage, long target, java.io.File temporary) {
+    boolean chatTarget = targetPage.equals("chat");
+    if (chatTarget) chatImageImports.add(target);
     toast(uris.size() > 1 ? "Подготавливаю изображения…" : "Подготавливаю изображение…");
     io.execute(
         () -> {
           int added = 0, failed = 0, skipped = 0;
-          boolean chatTarget = targetPage.equals("chat");
           String list = "";
           try {
             // Источник правды для заметки — черновик, его редактор ведёт при каждом изменении;
@@ -9810,7 +9830,11 @@ public final class MainActivity extends Activity
           int addedNow = added, failedNow = failed, skippedNow = skipped;
           runOnUiThread(
               () -> {
-                if (isDestroyed()) return;
+                if (chatTarget) chatImageImports.remove(target);
+                if (isDestroyed()) {
+                  if (chatTarget && addedNow > 0) ChatRunner.changed();
+                  return;
+                }
                 if (failedNow > 0)
                   toast(
                       addedNow == 0
