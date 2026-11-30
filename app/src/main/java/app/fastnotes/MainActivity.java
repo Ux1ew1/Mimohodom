@@ -3117,18 +3117,63 @@ public final class MainActivity extends Activity
     render();
   }
 
-  /**
-   * Страница «Заметки» (0.10.24, вариант А с холста): заголовок, поиск строкой под ним, ряд
-   * папок и «кладка» — два столбца карточек, высота каждой по её содержимому.
-   */
+  private enum NotesOrder {
+    UPDATED("Недавно изменённые", n -> n.updated, false),
+    NEWEST("По созданию: сначала новые", n -> n.created, false),
+    OLDEST("По созданию: сначала старые", n -> n.created, true);
+
+    final String label;
+    final Comparator<Note> comparator;
+
+    NotesOrder(String label, java.util.function.ToLongFunction<Note> date, boolean oldestFirst) {
+      this.label = label;
+      Comparator<Note> ascending = Comparator.comparingLong(date).thenComparingLong(n -> n.id);
+      comparator = oldestFirst ? ascending : ascending.reversed();
+    }
+  }
+
+  private void pickNotesOrder(NotesOrder current) {
+    NotesOrder[] choices = NotesOrder.values();
+    String[] labels = new String[choices.length];
+    for (int i = 0; i < choices.length; i++) labels[i] = choices[i].label;
+    new Ask(this)
+        .setTitle("Сортировка заметок")
+        .setSingleChoiceItems(labels, current.ordinal(), (dialog, index) -> {
+          dialog.dismiss();
+          if (choices[index] == current) return;
+          prefs.edit().putString("notesOrder", choices[index].name()).apply();
+          notesAnchor = 0;
+          hideKeyboard();
+          render();
+        })
+        .show();
+  }
+
   private void notes() {
     boolean grid = prefs.getBoolean("grid", true);
+    NotesOrder order = switch (prefs.getString("notesOrder", "")) {
+      case "NEWEST" -> NotesOrder.NEWEST;
+      case "OLDEST" -> NotesOrder.OLDEST;
+      default -> NotesOrder.UPDATED;
+    };
     FrameLayout bar = (FrameLayout) topBar(false, true);
     TextView heading = text("Заметки", 30, INK);
     heading.setTypeface(Typeface.create("serif", Typeface.NORMAL));
+    heading.setMaxLines(1);
+    heading.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    heading.setAutoSizeTextTypeUniformWithConfiguration(
+        20, 30, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
     if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
+    FrameLayout.LayoutParams headingParams =
+        new FrameLayout.LayoutParams(-1, -2, Gravity.START | Gravity.CENTER_VERTICAL);
+    headingParams.setMarginEnd(dp(188));
+    bar.addView(heading, headingParams);
+    FrameLayout.LayoutParams sortParams =
+        new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.END | Gravity.CENTER_VERTICAL);
+    sortParams.setMarginEnd(dp(144));
     bar.addView(
-        heading, new FrameLayout.LayoutParams(-2, -2, Gravity.START | Gravity.CENTER_VERTICAL));
+        barIcon("sort", "Сортировка заметок. " + order.label, () -> pickNotesOrder(order)),
+        sortParams);
     View layout =
         barIcon(
             grid ? "list" : "grid",
@@ -3170,6 +3215,7 @@ public final class MainActivity extends Activity
             long top = tops.getOrDefault(n.id, 0L);
             if (!search.trim().isEmpty() || top == 0 || top == n.id) visibleNotes.add(n);
           }
+          visibleNotes.sort(order.comparator);
           count.setText(getString(R.string.notes_count, visibleNotes.size()));
           listing.setContentDescription(count.getText());
           if (visibleNotes.isEmpty()) {
@@ -3189,10 +3235,11 @@ public final class MainActivity extends Activity
               }));
           }
           int columns = grid ? (getResources().getConfiguration().screenWidthDp >= 600 ? 3 : 2) : 1;
-          // Кладка: карточки идут в столбцы, каждая — в тот, где сейчас меньше «высоты» (оценка
-          // по содержимому, без замеров). Раскрытая колода прерывает кладку своим блоком.
+          // При сортировке по созданию ряды сохраняют хронологию слева направо.
+          boolean chronologicalGrid = grid && order != NotesOrder.UPDATED;
           LinearLayout[] cols = null;
           float[] filled = new float[columns];
+          int nextColumn = 0;
           for (Note n : visibleNotes) {
             List<Long> members = groups.getOrDefault(n.id, Collections.emptyList());
             boolean expanded =
@@ -3225,11 +3272,14 @@ public final class MainActivity extends Activity
               }
               gap(listing, 6);
             } else {
-              if (cols == null) {
+              if (cols == null || nextColumn == columns) {
                 cols = masonryRow(listing, columns);
                 Arrays.fill(filled, 0);
+                nextColumn = 0;
               }
-              placeCard(cols, filled, groupedCard(n, grid), cardWeight(n) + (members.isEmpty() ? 0 : 0.6f));
+              View card = groupedCard(n, grid);
+              if (chronologicalGrid) addNoteCard(cols[nextColumn++], card);
+              else placeCard(cols, filled, card, cardWeight(n) + (members.isEmpty() ? 0 : 0.6f));
             }
           }
           membersCache = null;
@@ -3279,10 +3329,14 @@ public final class MainActivity extends Activity
   private void placeCard(LinearLayout[] cols, float[] filled, View card, float weight) {
     int target = 0;
     for (int i = 1; i < cols.length; i++) if (filled[i] < filled[target] - 0.01f) target = i;
+    addNoteCard(cols[target], card);
+    filled[target] += weight;
+  }
+
+  private void addNoteCard(LinearLayout column, View card) {
     LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
     p.bottomMargin = dp(10);
-    cols[target].addView(card, p);
-    filled[target] += weight;
+    column.addView(card, p);
   }
 
   /** Примерная высота карточки в строках: заголовок, текст, фото, метки. */
@@ -11505,6 +11559,14 @@ public final class MainActivity extends Activity
             c.drawCircle(4, y, .5f, paint);
             c.drawLine(9, y, 21, y, paint);
           }
+        }
+        case "sort" -> {
+          c.drawLine(3, 5, 13, 5, paint);
+          c.drawLine(3, 10, 11, 10, paint);
+          c.drawLine(3, 15, 9, 15, paint);
+          c.drawLine(17, 5, 17, 19, paint);
+          c.drawLine(13, 15, 17, 19, paint);
+          c.drawLine(17, 19, 21, 15, paint);
         }
         case "folder" -> {
           Path outline = new Path();
