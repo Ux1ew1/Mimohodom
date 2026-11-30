@@ -14,6 +14,13 @@ public final class ChatRunner {
     void changed();
   }
 
+  static final class Delivery {
+    final long startedAt = SystemClock.uptimeMillis();
+    volatile boolean processing;
+    volatile boolean finished;
+    long replyId;
+  }
+
   private static final ExecutorService worker = Executors.newSingleThreadExecutor();
   private static WeakReference<Listener> listener = new WeakReference<>(null);
   public static volatile long running = 0, errorChat = 0, usageChat = 0;
@@ -58,7 +65,7 @@ public final class ChatRunner {
    * чате: в каждый следующий запрос уходят последние картинки чата, так что присылать их заново
    * не нужно. {@code imageModel} — модель для запросов с картинками; пусто — обычная модель.
    */
-  public static synchronized void send(
+  static synchronized Delivery send(
       Context context,
       long chat,
       String key,
@@ -67,7 +74,8 @@ public final class ChatRunner {
       int maxTokens,
       String image,
       String imageModel) {
-    if (running != 0) return;
+    if (running != 0) return null;
+    Delivery delivery = new Delivery();
     running = chat;
     error = "";
     errorChat = 0;
@@ -76,6 +84,7 @@ public final class ChatRunner {
     boolean local = LocalLlm.enabled(context);
     worker.execute(
         () -> {
+          long replyId = 0;
           try (Store store = new Store(app, local)) {
             // Чат начат помощником (вопрос «как дела»): помнит факты из ответов.
             String origin = store.chatOrigin(chat);
@@ -99,6 +108,7 @@ public final class ChatRunner {
             // Картинки теперь принадлежат чату (записаны в сообщении), черновик вложения не нужен.
             if (fresh && image.equals(settings.getString("chatImage." + chat, "")))
               settings.edit().remove("chatImage." + chat).apply();
+            delivery.processing = true;
             changed();
             long planNote = store.chatNote(chat);
             if (planNote > 0 && !store.aiAllowed(planNote))
@@ -111,7 +121,7 @@ public final class ChatRunner {
             if (ChatOrigin.PLAN.equals(origin) && planNote <= 0)
               throw new java.io.IOException("Заметка этого чата недоступна.");
             if (planNote > 0 && (local || ChatOrigin.PLAN.equals(origin))) {
-              planReply(store, chat, planNote, model, query, history,
+              replyId = planReply(store, chat, planNote, model, query, history,
                   local ? PlanChat.MAX_TOKENS : maxTokens, payload -> store.complete(key, payload));
               return;
             }
@@ -147,7 +157,7 @@ public final class ChatRunner {
                         + (result.reminder > 0 ? ". В ней доступно предложение напоминания." : ".");
                 answer.sources =
                     new JSONArray().put(new JSONObject().put("id", id).put("title", result.title));
-                store.message(chat, "assistant", answer.text, answer.sources);
+                replyId = store.message(chat, "assistant", answer.text, answer.sources);
                 store.getWritableDatabase().setTransactionSuccessful();
               } finally {
                 store.getWritableDatabase().endTransaction();
@@ -305,7 +315,7 @@ public final class ChatRunner {
                     sourcePrefs.edit().remove("reminderSource").apply();
                   }
                 }
-                store.message(
+                replyId = store.message(
                     chat,
                     "assistant",
                     checkin ? ChatMemo.attach(answer.text, answer.facts) : answer.text,
@@ -353,10 +363,13 @@ public final class ChatRunner {
                         + " поддержкой изображений, если прикреплена картинка.";
             errorChat = chat;
           } finally {
+            delivery.replyId = errorChat == chat ? 0 : replyId;
+            delivery.finished = true;
             running = 0;
             changed();
           }
         });
+    return delivery;
   }
 
   interface AgentCompletion {
@@ -578,7 +591,7 @@ public final class ChatRunner {
    * план, задаёт вопрос с вариантами или присылает план. План не записывается сам — он ложится в
    * черновик сообщения, сохраняет его пользователь кнопкой.
    */
-  static void planReply(
+  static long planReply(
       Store store, long chat, long noteId, String model, String query, JSONArray history,
       int maxTokens, AgentCompletion completion)
       throws Exception {
@@ -625,10 +638,10 @@ public final class ChatRunner {
       }
       if (reply.edit != null) draft.put("edit", reply.edit.toJson());
     }
-    if (!store.chatExists(chat)) return;
+    if (!store.chatExists(chat)) return 0;
     if (!store.aiAllowed(noteId))
       throw new java.io.IOException("Заметка недоступна для обсуждения с ИИ.");
-    store.message(chat, "assistant", PlanChat.store(reply), new JSONArray(), draft);
+    long replyId = store.message(chat, "assistant", PlanChat.store(reply), new JSONArray(), draft);
     StringBuilder used = new StringBuilder(store.localMode() ? "Локальная модель" : "Чат по заметке");
     JSONObject tokens = response.optJSONObject("usage");
     if (tokens != null && tokens.has("total_tokens"))
@@ -637,5 +650,6 @@ public final class ChatRunner {
       used.append(" · ").append(tokens.optString("cost_rub")).append(" ₽");
     usage = used.toString();
     usageChat = chat;
+    return replyId;
   }
 }

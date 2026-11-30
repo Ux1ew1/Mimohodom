@@ -1,5 +1,6 @@
 package app.fastnotes;
 
+import android.animation.ValueAnimator;
 import android.Manifest;
 import android.app.*;
 import android.content.*;
@@ -28,6 +29,13 @@ public final class MainActivity extends Activity
     implements ChatRunner.Listener, ImageRunner.Listener, VideoRunner.Listener, DayDigestRunner.Listener {
   // Accessed on the main thread. Imports can outlive the Activity that started them.
   private static final Set<Long> chatImageImports = new HashSet<>();
+  private static final String CHAT_MOTION = "chatMotion";
+  private ChatRunner.Delivery chatDelivery;
+  private long deliveryChat;
+  private long revealStartedAt;
+  private boolean showChatStages;
+  private boolean chatForeground;
+  private ValueAnimator chatMotion;
 
   /** Белый для текста и значков на цветной заливке: одинаковый в обеих темах. */
   private static final int WHITE = 0xFFFFFFFF;
@@ -446,6 +454,7 @@ public final class MainActivity extends Activity
   @Override
   protected void onResume() {
     super.onResume();
+    chatForeground = true;
     ChatRunner.listen(this);
     ImageRunner.listen(this);
     VideoRunner.listen(this);
@@ -482,6 +491,8 @@ public final class MainActivity extends Activity
 
   @Override
   protected void onPause() {
+    chatForeground = false;
+    clearChatMotion();
     dayClock.removeCallbacks(refreshDay);
     flushCredentials();
     stash();
@@ -923,6 +934,8 @@ public final class MainActivity extends Activity
   }
 
   private void render() {
+    stopChatMotion();
+    if (!"chat".equals(page) || deliveryChat != chat) chatDelivery = null;
     dayClock.removeCallbacks(refreshDay);
     flushCredentials();
     rendering = true;
@@ -5603,6 +5616,16 @@ public final class MainActivity extends Activity
     LinearLayout messages = column();
     ScrollView scroller = scroll(messages);
     content.addView(scroller, new LinearLayout.LayoutParams(-1, 0, 1));
+    ChatRunner.Delivery delivery = chatDelivery;
+    long revealReply = 0;
+    if (delivery != null && !ValueAnimator.areAnimatorsEnabled()) {
+      chatDelivery = null;
+      delivery = null;
+    }
+    if (delivery != null && delivery.finished && ChatRunner.running != chat) {
+      revealReply = delivery.replyId;
+      if (revealReply == 0) chatDelivery = null;
+    }
     JSONArray history = chat == 0 ? new JSONArray() : store.messages(chat);
     if (history.length() == 0 && planOf != null) {
       gap(messages, 12);
@@ -5665,12 +5688,19 @@ public final class MainActivity extends Activity
         String said = asked == null ? part.text : asked.text;
         String shown = part.recap ? said.replaceFirst("^Итог\\.?\\s*", "") : said;
         // Ответы помощника выводим с разметкой, свои сообщения — как есть.
-        body.setText(
+        CharSequence styled =
             user
                 ? linkedAnswer(shown, m.getJSONArray("sources"))
-                : styledAnswer(shown, m.getJSONArray("sources")));
-        body.setMovementMethod(LinkMovementMethod.getInstance());
-        View.OnClickListener menu = v -> messageMenu(shown, user, pictures.images);
+                : styledAnswer(shown, m.getJSONArray("sources"));
+        boolean reveal = revealReply > 0 && revealReply == m.getLong("id") && styled.length() > 0;
+        if (!reveal) {
+          body.setText(styled);
+          body.setMovementMethod(LinkMovementMethod.getInstance());
+        }
+        View.OnClickListener menu = v -> {
+          if (reveal && chatMotion != null) chatMotion.end();
+          else messageMenu(shown, user, pictures.images);
+        };
         boolean[] linkTouch = {false};
         body.setOnTouchListener((view, event) -> {
           if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
@@ -5689,22 +5719,23 @@ public final class MainActivity extends Activity
           if (!shown.isEmpty()) gap(bubble, 4);
         }
         if (!shown.isEmpty() || pictures.images.isEmpty()) bubble.addView(body);
+        LinearLayout details = reveal ? column() : bubble;
         if (!part.facts.isEmpty()) {
           // То, что помощник запомнил из этого сообщения, — серым.
-          gap(bubble, 4);
+          gap(details, 4);
           for (String fact : part.facts) {
             TextView memory = text("✓ Запомнил: " + fact, 12, MUTED);
             memory.setLineSpacing(dp(1), 1);
-            bubble.addView(memory);
+            details.addView(memory);
           }
         }
         if (asked != null
             && !asked.options.isEmpty()
             && i == history.length() - 1
             && ChatRunner.running == 0) {
-          gap(bubble, 6);
+          gap(details, 6);
           for (String option : asked.options) {
-            bubble.addView(
+            details.addView(
                 compactButton(
                     option,
                     false,
@@ -5712,38 +5743,38 @@ public final class MainActivity extends Activity
                       chatInput.setText(option);
                       send();
                     }));
-            gap(bubble, 4);
+            gap(details, 4);
           }
         }
         String draftJson = m.optString("draft", "");
         if (!user && !draftJson.isEmpty() && !store.ownsDraft(new JSONObject(draftJson))) {
-          chatNote(bubble, "Черновик доступен на исходном устройстве.");
+          chatNote(details, "Черновик доступен на исходном устройстве.");
         } else if (!user && !draftJson.isEmpty()
             && CollectionDraft.KIND.equals(new JSONObject(draftJson).optString("kind"))) {
-          collectionDraftView(bubble, m.getLong("id"), new JSONObject(draftJson));
+          collectionDraftView(details, m.getLong("id"), new JSONObject(draftJson));
         } else if (!user && !draftJson.isEmpty() && CommandDraft.isDraft(new JSONObject(draftJson))) {
-          commandDraftView(bubble, m.getLong("id"), new JSONObject(draftJson));
+          commandDraftView(details, m.getLong("id"), new JSONObject(draftJson));
         } else if (!user
             && !draftJson.isEmpty()
             && (new JSONObject(draftJson).has("plan") || new JSONObject(draftJson).has("edit"))) {
-          noteDraftView(bubble, m.getLong("id"), new JSONObject(draftJson));
+          noteDraftView(details, m.getLong("id"), new JSONObject(draftJson));
         } else if (!user && !draftJson.isEmpty() && new JSONObject(draftJson).has("kind")
             && new JSONObject(draftJson).optString("kind").startsWith("progress")) {
           // «Как продвигается?»: варианты — кнопками выше, карточки «В корзину» и «Перенести».
-          progressDraftView(bubble, m.getLong("id"), new JSONObject(draftJson));
+          progressDraftView(details, m.getLong("id"), new JSONObject(draftJson));
         } else if (!user && !draftJson.isEmpty() && ReminderBatch.isBatch(new JSONObject(draftJson))) {
-          reminderBatchView(bubble, m.getLong("id"), new JSONObject(draftJson));
+          reminderBatchView(details, m.getLong("id"), new JSONObject(draftJson));
         } else if (!user && !draftJson.isEmpty()) {
           JSONObject draft = new JSONObject(draftJson);
           long message = m.getLong("id");
-          gap(bubble, 6);
-          chatNote(bubble, "Можно сохранить в заметку");
+          gap(details, 6);
+          chatNote(details, "Можно сохранить в заметку");
           TextView draftTitle = text(draft.getString("title"), 13, GREEN);
           draftTitle.setTypeface(null, Typeface.BOLD);
-          bubble.addView(draftTitle);
-          TextView excerpt = chatNote(bubble, Retrieval.excerpt(draft.getString("body"), "", 200));
+          details.addView(draftTitle);
+          TextView excerpt = chatNote(details, Retrieval.excerpt(draft.getString("body"), "", 200));
           excerpt.setPadding(0, dp(2), 0, 0);
-          gap(bubble, 6);
+          gap(details, 6);
           LinearLayout draftActions = row();
           draftActions.addView(
               compactButton("Проверить и сохранить", false, () -> reviewChatDraft(message, draft)),
@@ -5760,11 +5791,11 @@ public final class MainActivity extends Activity
                     render();
                   }),
               new LinearLayout.LayoutParams(0, -2, 1));
-          bubble.addView(draftActions);
+          details.addView(draftActions);
         }
         JSONArray sources = m.getJSONArray("sources");
         if (sources.length() > 0) {
-          gap(bubble, 6);
+          gap(details, 6);
           for (int j = 0; j < sources.length(); j++) {
             JSONObject s = sources.getJSONObject(j);
             if (s.optBoolean("contextOnly")) continue;
@@ -5789,21 +5820,29 @@ public final class MainActivity extends Activity
             source.setOnClickListener(v -> openNote(id));
             LinearLayout.LayoutParams sourceParams = new LinearLayout.LayoutParams(-1, -2);
             sourceParams.topMargin = dp(3);
-            bubble.addView(source, sourceParams);
+            details.addView(source, sourceParams);
           }
+        }
+        if (reveal) {
+          View stages = showChatStages ? chatStages(messages, null) : null;
+          bubble.addView(details);
+          revealChatReply(scroller, messages, body, styled, details, stages);
         }
         messages.addView(bubble);
         gap(messages, 5);
       } catch (JSONException ignored) {
       }
     if (ChatRunner.running == chat && chat != 0) {
-      LinearLayout waiting = row();
-      ProgressBar progress = new ProgressBar(this);
-      waiting.addView(progress, new LinearLayout.LayoutParams(dp(18), dp(18)));
-      String stage = LocalLlm.stage();
-      TextView waitingText = chatNote(waiting, stage.isEmpty() ? "Подготавливаю ответ…" : stage);
-      waitingText.setPadding(dp(8), 0, 0, 0);
-      messages.addView(waiting);
+      if (chatDelivery != null && showChatStages) chatStages(messages, chatDelivery);
+      else {
+        LinearLayout waiting = row();
+        ProgressBar progress = new ProgressBar(this);
+        waiting.addView(progress, new LinearLayout.LayoutParams(dp(18), dp(18)));
+        String stage = LocalLlm.stage();
+        TextView waitingText = chatNote(waiting, stage.isEmpty() ? "Подготавливаю ответ…" : stage);
+        waitingText.setPadding(dp(8), 0, 0, 0);
+        messages.addView(waiting);
+      }
       gap(messages, 6);
     }
     if (ChatRunner.errorChat == chat && !ChatRunner.error.isEmpty()) {
@@ -5929,6 +5968,143 @@ public final class MainActivity extends Activity
     }
     watch(chatInput, this::stash);
     scroller.post(() -> scroller.fullScroll(View.FOCUS_DOWN));
+  }
+
+  private void stopChatMotion() {
+    if (chatMotion == null) return;
+    chatMotion.removeAllListeners();
+    chatMotion.cancel();
+    chatMotion = null;
+  }
+
+  private void clearChatMotion() {
+    stopChatMotion();
+    chatDelivery = null;
+  }
+
+  private View chatStages(LinearLayout messages, ChatRunner.Delivery delivery) {
+    boolean received = delivery == null;
+    String[] titles = {"Отправка", "Обработка", received ? "Ответ получен" : "Получение ответа"};
+    LinearLayout labels = column();
+    labels.setPadding(dp(31), dp(5), dp(12), dp(5));
+    TextView[] steps = new TextView[titles.length];
+    for (int i = 0; i < titles.length; i++) {
+      TextView step = text(titles[i], 12, received && i == 2 ? GREEN : MUTED);
+      step.setMinHeight(dp(24));
+      step.setGravity(Gravity.CENTER_VERTICAL);
+      labels.addView(step);
+      steps[i] = step;
+    }
+    String localStage = LocalLlm.stage();
+    if (!received && !localStage.isEmpty()) chatNote(labels, localStage);
+    class StagePanel extends FrameLayout {
+      final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+      int active = received ? 2 : 0;
+      float pulse = 1;
+      float connector = received ? 1 : 0;
+
+      StagePanel() {
+        super(MainActivity.this);
+        setWillNotDraw(false);
+        setBackground(shape(SURFACE, 10));
+        addView(labels, new FrameLayout.LayoutParams(-1, -2));
+      }
+
+      @Override
+      protected void onDraw(Canvas canvas) {
+        float x = dp(15);
+        for (int i = 0; i < steps.length; i++) {
+          float y = steps[i].getTop() + steps[i].getHeight() / 2f;
+          if (i + 1 < steps.length) {
+            float next = steps[i + 1].getTop() + steps[i + 1].getHeight() / 2f;
+            paint.setColor(LINE);
+            canvas.drawRect(x - dp(1), y, x + dp(1), next, paint);
+            if (i < active) {
+              paint.setColor(GREEN);
+              canvas.drawRect(x - dp(1), y, x + dp(1), y + (next - y) * connector, paint);
+            }
+          }
+          paint.setColor(SURFACE);
+          canvas.drawCircle(x, y, dp(6), paint);
+          paint.setColor(i <= active ? GREEN : LINE);
+          if (!received && i == active) paint.setAlpha((int) (140 + 115 * pulse));
+          canvas.drawCircle(x, y, dp(i == active ? 4 : 3), paint);
+        }
+      }
+    }
+    StagePanel panel = new StagePanel();
+    LinearLayout.LayoutParams margins = new LinearLayout.LayoutParams(-1, -2);
+    margins.bottomMargin = dp(5);
+    messages.addView(panel, margins);
+    if (!received) {
+      steps[0].setTextColor(GREEN);
+      ValueAnimator pulse = ValueAnimator.ofFloat(.15f, 1);
+      pulse.setDuration(680);
+      pulse.setRepeatMode(ValueAnimator.REVERSE);
+      pulse.setRepeatCount(ValueAnimator.INFINITE);
+      pulse.addUpdateListener(animation -> {
+        long elapsed = SystemClock.uptimeMillis() - delivery.startedAt;
+        int active = delivery.processing && elapsed >= 260 ? 1 : 0;
+        if (active != panel.active) {
+          steps[panel.active].setTextColor(MUTED);
+          panel.active = active;
+          steps[active].setTextColor(GREEN);
+        }
+        panel.connector = Math.min(1f, Math.max(0, elapsed - 260) / 180f);
+        panel.pulse = (float) animation.getAnimatedValue();
+        panel.invalidate();
+      });
+      chatMotion = pulse;
+      pulse.start();
+    }
+    return panel;
+  }
+
+  private void revealChatReply(ScrollView scroller, LinearLayout messages, TextView body,
+      CharSequence styled, View details, View stages) {
+    details.setVisibility(View.GONE);
+    android.icu.text.BreakIterator breaks = android.icu.text.BreakIterator.getCharacterInstance();
+    breaks.setText(styled.toString());
+    long now = SystemClock.uptimeMillis();
+    if (revealStartedAt == 0) revealStartedAt = now;
+    int duration = Math.max(320, Math.min(2200, styled.length() * 12));
+    int frames = Math.max(1, duration / 34);
+    ValueAnimator typing = ValueAnimator.ofInt(0, frames);
+    typing.setDuration(duration);
+    typing.setInterpolator(new android.view.animation.LinearInterpolator());
+    typing.addUpdateListener(animation -> {
+      int frame = (int) animation.getAnimatedValue();
+      int target = Math.max(1, (int) ((long) styled.length() * frame / frames));
+      int end = target == styled.length() ? target : breaks.following(target - 1);
+      if (body.length() == end) return;
+      followChatReply(scroller, messages);
+      body.setText(styled.subSequence(0, end));
+    });
+    typing.addListener(new android.animation.AnimatorListenerAdapter() {
+      @Override
+      public void onAnimationEnd(android.animation.Animator animation) {
+        followChatReply(scroller, messages);
+        body.setText(styled);
+        body.setMovementMethod(LinkMovementMethod.getInstance());
+        details.setVisibility(View.VISIBLE);
+        if (stages != null) stages.setVisibility(View.GONE);
+        chatMotion = null;
+        chatDelivery = null;
+      }
+    });
+    chatMotion = typing;
+    typing.start();
+    typing.setCurrentPlayTime(Math.min(duration, now - revealStartedAt));
+  }
+
+  private void followChatReply(ScrollView scroller, LinearLayout messages) {
+    int bottom = messages.getHeight() - scroller.getHeight();
+    int current = scroller.getScrollY();
+    if (bottom - current > dp(24) || !scroller.isAttachedToWindow()) return;
+    OneShotPreDrawListener.add(scroller, () -> {
+      if (scroller.getScrollY() == current)
+        scroller.scrollTo(0, Math.max(0, messages.getHeight() - scroller.getHeight()));
+    });
   }
 
   /**
@@ -7044,6 +7220,7 @@ public final class MainActivity extends Activity
       return;
     }
     sendPlain = false;
+    boolean staged = chat == 0 || planning || !image.isEmpty();
     if (chat == 0) {
       chat = store.newChat(Note.autoTitle("", query));
       if (prefs.contains("chatModel.0")) {
@@ -7057,7 +7234,7 @@ public final class MainActivity extends Activity
     chatInput.setText("");
     prefs.edit().remove("chatDraft." + chat).apply();
     hideKeyboard();
-    ChatRunner.send(
+    ChatRunner.Delivery delivery = ChatRunner.send(
         this,
         chat,
         key,
@@ -7066,6 +7243,14 @@ public final class MainActivity extends Activity
         ManagerAnalysis.answerTokens(prefs.getInt("maxTokens", 0)),
         image,
         imageModel());
+    if (chatForeground && prefs.getBoolean(CHAT_MOTION, false) && ValueAnimator.areAnimatorsEnabled()
+        && !getSystemService(android.view.accessibility.AccessibilityManager.class)
+            .isTouchExplorationEnabled()) {
+      chatDelivery = delivery;
+      deliveryChat = chat;
+      showChatStages = staged;
+      revealStartedAt = 0;
+    }
     render();
   }
 
@@ -9039,6 +9224,14 @@ public final class MainActivity extends Activity
     content.addView(button("Проверить сейчас", false, this::manualAnalysis));
     checkInSettings();
     section("Эксперименты", true);
+    Switch motion = toggle("Анимация ответов в ИИ-чате", prefs.getBoolean(CHAT_MOTION, false));
+    motion.setOnCheckedChangeListener((v, checked) -> {
+      buzz(0);
+      prefs.edit().putBoolean(CHAT_MOTION, checked).apply();
+    });
+    content.addView(motion);
+    secondary(content, "Ответы печатаются постепенно. Этапы видны в первом запросе нового чата,"
+        + " в чате по плану и при отправке изображений.");
     Switch attention = toggle("Баллы внимания помощника", prefs.getBoolean("attentionPoints", false));
     attention.setOnCheckedChangeListener(
         (v, checked) -> {

@@ -1655,11 +1655,11 @@ public final class Store extends SQLiteOpenHelper implements Polza.Memory {
     }
   }
 
-  public void message(long chat, String role, String body, JSONArray sources) {
-    message(chat, role, body, sources, null);
+  public long message(long chat, String role, String body, JSONArray sources) {
+    return message(chat, role, body, sources, null);
   }
 
-  public void message(long chat, String role, String body, JSONArray sources, JSONObject draft) {
+  public long message(long chat, String role, String body, JSONArray sources, JSONObject draft) {
     ContentValues v = new ContentValues();
     v.put("chat", chat);
     v.put("role", role);
@@ -1667,7 +1667,7 @@ public final class Store extends SQLiteOpenHelper implements Polza.Memory {
     v.put("sources", sources.toString());
     v.put("created", System.currentTimeMillis());
     v.put("draft", draft == null ? "" : draft.toString());
-    getWritableDatabase().insertOrThrow("messages", null, v);
+    return getWritableDatabase().insertOrThrow("messages", null, v);
   }
 
   public JSONArray messages(long chat) {
