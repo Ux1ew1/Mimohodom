@@ -1283,7 +1283,7 @@ public final class MainActivity extends Activity
   private EditText notesSearchOverlay(TextView count) {
     FrameLayout bar = new FrameLayout(this);
     View folders = folderChips();
-    FrameLayout.LayoutParams folderParams = new FrameLayout.LayoutParams(-1, -2);
+    FrameLayout.LayoutParams folderParams = new FrameLayout.LayoutParams(-1, dp(36));
     folderParams.topMargin = dp(54);
     bar.addView(folders, folderParams);
     // Папки задают постоянную высоту строки. Поверх неё растёт только панель поиска.
@@ -1326,11 +1326,12 @@ public final class MainActivity extends Activity
     panel.addView(box, new LinearLayout.LayoutParams(-1, dp(46)));
     count.setGravity(Gravity.CENTER_VERTICAL);
     count.setPadding(dp(16), 0, dp(12), 0);
-    panel.addView(count, new LinearLayout.LayoutParams(-1, -1));
+    panel.addView(count, new LinearLayout.LayoutParams(-1, 0, 1));
     FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-1, dp(46), Gravity.TOP);
     bar.addView(panel, params);
     content.addView(bar);
-    SearchMotion motion = new SearchMotion(params, panel, clear, folders, count);
+    SearchMotion motion = new SearchMotion(
+        params, panel, clear, folders, count, folderParams.topMargin + folderParams.height);
     closeSearch =
         () -> {
           field.setText("");
@@ -1367,6 +1368,7 @@ public final class MainActivity extends Activity
   private final class SearchMotion {
     final FrameLayout.LayoutParams params;
     final View box, clear, folders, count;
+    final int expandedHeight;
     android.animation.ValueAnimator running;
     float fraction;
 
@@ -1374,21 +1376,19 @@ public final class MainActivity extends Activity
         FrameLayout.LayoutParams params,
         View box,
         View clear,
-        View folders, View count) {
+        View folders, View count, int expandedHeight) {
       this.params = params;
       this.box = box;
       this.clear = clear;
       this.folders = folders;
       this.count = count;
-      folders.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
-        if (b - t != ob - ot && fraction != 0) apply(fraction);
-      });
+      this.expandedHeight = expandedHeight;
     }
 
     void apply(float f) {
       fraction = f;
       params.leftMargin = params.rightMargin = Math.round(dp(8) * (1 - f));
-      params.height = dp(46) + Math.round((dp(8) + folders.getHeight()) * f);
+      params.height = dp(46) + Math.round((expandedHeight - dp(46)) * f);
       box.setLayoutParams(params);
       box.setElevation(dp(2) * f);
       clear.setAlpha(f);
