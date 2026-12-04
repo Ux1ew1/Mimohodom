@@ -84,29 +84,41 @@ impl Store {
 
     /// Заметки с непринятым предложением, время которого ещё впереди: (id, время, причина).
     pub fn pending_suggestions(&self, now: i64) -> Result<Vec<(i64, i64, String)>> {
-        let mut st = self.conn.prepare("SELECT id,suggestion,suggestion_reason FROM notes WHERE suggestion>?1 AND reminder=0 ORDER BY suggestion")?;
+        let mut st = self.conn.prepare("SELECT id,suggestion,suggestion_reason FROM notes
+            WHERE coalesce(trashed,0)=0 AND suggestion>?1 AND reminder=0
+            AND folder NOT IN (SELECT id FROM folders WHERE incognito=1) ORDER BY suggestion")?;
         let rows = st.query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    pub fn suggestion_dates(&self, id: i64, now: i64) -> Result<Vec<i64>> {
+        let (first, raw): (i64,Option<String>) = self.conn.query_row("SELECT suggestion,suggestion_times FROM notes WHERE id=?1",[id],|r| Ok((r.get(0)?,r.get(1)?)))?;
+        let mut dates: Vec<i64> = raw.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        dates.push(first); dates.retain(|t| *t>now); dates.sort_unstable(); dates.dedup();
+        Ok(dates)
+    }
+
     pub fn dismiss_suggestion(&self, id: i64) -> Result<()> {
-        self.conn.execute("UPDATE notes SET suggestion=0,suggestion_reason='' WHERE id=?1", params![id])?;
+        self.conn.execute("UPDATE notes SET suggestion=0,suggestion_times=NULL,suggestion_reason='' WHERE id=?1", params![id])?;
         Ok(())
     }
 
     /// Ставит предложенное напоминание. Подсказки ИИ сохраняются: правка по команде пользователя не
     /// должна заставлять помощника заново платить за разбор той же заметки.
     pub fn accept_suggestion(&self, id: i64) -> Result<()> {
+        if !self.ai_allowed(id)? { bail!("Предложение недоступно"); }
         let n = self.note(id)?.ok_or_else(|| anyhow!("Заметка уже удалена"))?;
-        let (at, _) = self.suggestion(id);
-        if at <= now_ms() || n.reminder != 0 {
+        let dates = self.suggestion_dates(id,now_ms())?;
+        if dates.is_empty() || n.reminder != 0 {
             self.dismiss_suggestion(id)?;
             return Err(anyhow!("Время предложения уже прошло"));
         }
         let ai = policy::metadata_read(&n.metadata).get("ai").cloned().unwrap_or(Value::Null);
-        let saved = self.save_note(&SaveInput { id: Some(id), title: n.title.clone(), body: n.body.clone(), reminder: at, lead: -1, ..Default::default() })?;
+        let tx = self.conn.unchecked_transaction()?;
+        let saved = self.write_note(&SaveInput { id: Some(id), title: n.title.clone(), body: n.body.clone(), reminder: dates[0], repeat: if dates.len()>1 {5} else {0}, lead: -1, ..Default::default() },None,Some(&json!(dates).to_string()))?;
         self.apply_metadata(saved.id, saved.updated, &ai)?;
         self.conn.execute("UPDATE notes SET ai_checked=updated WHERE id=?1", params![id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -115,7 +127,7 @@ impl Store {
     pub fn review_batch(&self, manual: bool) -> Result<Vec<Note>> {
         let mut st = self.conn.prepare(
             "SELECT n.id,r.revision FROM notes n LEFT JOIN manager_review r ON r.note=n.id
-             WHERE n.id NOT IN (SELECT top FROM note_groups) AND n.id NOT IN (SELECT note FROM note_members)
+             WHERE coalesce(n.trashed,0)=0 AND n.id NOT IN (SELECT top FROM note_groups) AND n.id NOT IN (SELECT note FROM note_members)
              AND n.folder NOT IN (SELECT id FROM folders WHERE incognito=1)
              ORDER BY CASE WHEN r.note IS NULL THEN 0 ELSE 1 END, COALESCE(r.attempted,0), n.id",
         )?;
@@ -139,7 +151,7 @@ impl Store {
         let mut count = 0;
         let mut st = self.conn.prepare(
             "SELECT n.id,r.revision FROM manager_review r JOIN notes n ON n.id=r.note
-             WHERE r.failed=1 AND n.id NOT IN (SELECT top FROM note_groups) AND n.id NOT IN (SELECT note FROM note_members)",
+             WHERE coalesce(n.trashed,0)=0 AND r.failed=1 AND n.id NOT IN (SELECT top FROM note_groups) AND n.id NOT IN (SELECT note FROM note_members)",
         )?;
         let rows: Vec<(i64, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         for (id, rev) in rows {
@@ -212,6 +224,7 @@ impl Store {
             )?
         };
         if changed == 1 {
+            if suggestion>0 { self.conn.execute("UPDATE notes SET suggestion_times=?1 WHERE id=?2", params![json!(r.times).to_string(),n.id])?; }
             self.fts_put(n.id, &title, &n.body, &search)?;
         }
         Ok(changed == 1)
@@ -226,7 +239,7 @@ impl Store {
         let mut unchanged = Vec::new();
         for snapshot in batch {
             let Some(current) = self.note(snapshot.id)? else { continue };
-            if review::fingerprint(&current) != review::fingerprint(snapshot) {
+            if !self.ai_allowed(snapshot.id)? || review::fingerprint(&current) != review::fingerprint(snapshot) {
                 continue;
             }
             if let Some(r) = analysis.get(&snapshot.id) {
@@ -411,7 +424,7 @@ impl Store {
     // ---------- папки по темам ----------
 
     pub fn folder_keys(&self) -> Result<HashMap<String, i64>> {
-        Ok(self.folders()?.into_iter().map(|f| (f.key, f.id)).collect())
+        Ok(self.folders()?.into_iter().filter(|f| !f.incognito).map(|f| (f.key, f.id)).collect())
     }
 
     pub fn dismissed_topics(&self) -> HashSet<String> {
@@ -429,11 +442,11 @@ impl Store {
     // ---------- вопросы о планах ----------
 
     /// Начатый помощником чат: название и первое сообщение (вопрос).
-    pub fn new_assistant_chat(&self, title: &str, question: &str) -> Result<i64> {
+    pub fn new_assistant_chat(&self, title: &str, question: &str, sources: &[Value]) -> Result<i64> {
         let tx = self.conn.unchecked_transaction()?;
         let chat = self.new_chat(title)?;
         self.conn.execute("UPDATE chats SET kind=1 WHERE id=?1", params![chat])?;
-        self.add_message(chat, "assistant", question, &[], None)?;
+        self.add_message(chat, "assistant", question, sources, None)?;
         tx.commit()?;
         Ok(chat)
     }
@@ -461,26 +474,35 @@ impl Store {
     }
 
     /// Ближайшие заметки с напоминаниями: (время, название).
-    pub fn upcoming(&self, now: i64, limit: i64) -> Result<Vec<(i64, String)>> {
-        let mut st = self.conn.prepare("SELECT reminder,title FROM notes WHERE reminder>=?1
+    pub fn upcoming(&self, now: i64, limit: i64) -> Result<Vec<(i64, i64, String)>> {
+        let mut st = self.conn.prepare("SELECT id,reminder,title FROM notes WHERE coalesce(trashed,0)=0 AND reminder>=?1
             AND folder NOT IN (SELECT id FROM folders WHERE incognito=1) ORDER BY reminder LIMIT ?2")?;
-        let rows = st.query_map(params![now, limit], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let rows = st.query_map(params![now, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Свежие заметки: (название, текст).
-    pub fn recent_notes(&self, limit: i64) -> Result<Vec<(String, String)>> {
-        let mut st = self.conn.prepare("SELECT title,body FROM notes
-            WHERE folder NOT IN (SELECT id FROM folders WHERE incognito=1) ORDER BY updated DESC LIMIT ?1")?;
-        let rows = st.query_map(params![limit], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    pub fn recent_notes(&self, limit: i64) -> Result<Vec<(i64, String, String)>> {
+        let mut st = self.conn.prepare("SELECT id,title,body FROM notes
+            WHERE coalesce(trashed,0)=0 AND folder NOT IN (SELECT id FROM folders WHERE incognito=1) ORDER BY updated DESC LIMIT ?1")?;
+        let rows = st.query_map(params![limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Прошлые вопросы помощника с ответами пользователя (новые первыми).
-    pub fn past_questions(&self, limit: i64) -> Result<Vec<(String, String)>> {
+    pub fn past_questions(&self, limit: i64) -> Result<Vec<(String, String, Vec<Value>)>> {
         let mut st = self.conn.prepare("SELECT id FROM chats WHERE kind=1 ORDER BY id DESC LIMIT ?1")?;
         let ids: Vec<i64> = st.query_map(params![limit], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        Ok(ids.into_iter().map(|id| (self.first_message(id), self.user_text(id))).collect())
+        let mut past = Vec::new();
+        for id in ids {
+            let messages = self.messages(id)?;
+            let Some(first) = messages.first() else { continue };
+            let sources = first.sources.as_array().cloned().unwrap_or_default();
+            if self.ai_sources_allowed(&sources)? {
+                past.push((first.body.clone(), self.user_text(id), sources));
+            }
+        }
+        Ok(past)
     }
 }
 
@@ -579,7 +601,7 @@ mod tests {
         let n = add(&st, "", "в субботу в 10:00 сдать анализы в клинике");
         assert!(n.title_auto);
         let future = now_ms() + 3 * 86_400_000;
-        let r = AnalysisResult { title: "Сдать анализы".into(), reason: "в субботу в 10:00".into(), reminder: future, metadata: json!({"topics": ["здоровье"]}) };
+        let r = AnalysisResult { title: "Сдать анализы".into(), reason: "в субботу в 10:00".into(), reminder: future, times: vec![future], metadata: json!({"topics": ["здоровье"]}) };
         let before = st.current_seq().unwrap();
         assert!(st.apply_analysis(&n, &r).unwrap());
         let after = st.note(n.id).unwrap().unwrap();
@@ -752,12 +774,12 @@ mod tests {
         let log = st.log_list().unwrap();
         assert_eq!(log.len() as i64, KEEP_LOG);
         assert_eq!(log[0].1, "запись 39");
-        let chat = st.new_assistant_chat("Смены", "Когда у вас смена на этой неделе?").unwrap();
+        let chat = st.new_assistant_chat("Смены", "Когда у вас смена на этой неделе?", &[]).unwrap();
         assert_eq!(st.chat_kind(chat), 1);
         assert_eq!(st.user_text(chat), "");
         st.add_message(chat, "user", "в среду", &[], None).unwrap();
         assert_eq!(st.user_text(chat), "в среду");
-        assert_eq!(st.past_questions(3).unwrap(), vec![("Когда у вас смена на этой неделе?".to_string(), "в среду".to_string())]);
+        assert_eq!(st.past_questions(3).unwrap(), vec![("Когда у вас смена на этой неделе?".to_string(), "в среду".to_string(), vec![])]);
         assert!(st.last_user_message() > 0);
     }
 }

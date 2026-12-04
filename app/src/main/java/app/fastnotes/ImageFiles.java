@@ -88,9 +88,32 @@ public final class ImageFiles {
       canvas.drawBitmap(bitmap, 0, 0, null);
       bitmap.recycle();
       bitmap = flattened;
-      String name = UUID.randomUUID() + ".jpg";
-      File destination = file(c, name);
-      boolean saved = false;
+      return saveJpeg(c, bitmap);
+    } finally {
+      if (bitmap != null) bitmap.recycle();
+      raw.delete();
+    }
+  }
+
+  static String saveScreenshot(Context context, Bitmap bitmap) throws IOException {
+    int longest = Math.max(bitmap.getWidth(), bitmap.getHeight());
+    if (longest <= 2048) return saveJpeg(context, bitmap);
+    float scale = 2048f / longest;
+    Bitmap scaled = Bitmap.createScaledBitmap(bitmap,
+        Math.max(1, Math.round(bitmap.getWidth() * scale)),
+        Math.max(1, Math.round(bitmap.getHeight() * scale)), true);
+    try {
+      return saveJpeg(context, scaled);
+    } finally {
+      if (scaled != bitmap) scaled.recycle();
+    }
+  }
+
+  private static String saveJpeg(Context context, Bitmap bitmap) throws IOException {
+    String name = UUID.randomUUID() + ".jpg";
+    File destination = file(context, name);
+    boolean saved = false;
+    try {
       for (int quality : new int[] {88, 78, 68}) {
         try (OutputStream out = new FileOutputStream(destination)) {
           if (!bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out))
@@ -98,17 +121,12 @@ public final class ImageFiles {
         }
         if (destination.length() <= 2_000_000) {
           saved = true;
-          break;
+          return name;
         }
       }
-      if (!saved) {
-        destination.delete();
-        throw new IOException("Изображение слишком большое после сжатия");
-      }
-      return name;
+      throw new IOException("Изображение слишком большое после сжатия");
     } finally {
-      if (bitmap != null) bitmap.recycle();
-      raw.delete();
+      if (!saved) destination.delete();
     }
   }
 

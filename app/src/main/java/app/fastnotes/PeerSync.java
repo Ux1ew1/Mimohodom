@@ -2,6 +2,7 @@ package app.fastnotes;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.SystemClock;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -13,6 +14,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 /**
@@ -23,7 +26,9 @@ import java.util.function.Consumer;
 public final class PeerSync {
   private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
   private static final String STATUS = "peerSyncStatus", LAST = "peerSyncLast";
-  private static final long MIN_GAP_MS = 90_000;
+  static final long AUTO_INTERVAL_MS = 15_000;
+  private static final AtomicBoolean FOREGROUND_QUEUED = new AtomicBoolean();
+  private static long lastAttempt = -AUTO_INTERVAL_MS;
   private static volatile Runnable listener;
   private static volatile boolean running, lastChanged;
 
@@ -52,7 +57,9 @@ public final class PeerSync {
   }
 
   public static List<SyncStore.Peer> peers(Context c) {
-    return new SqliteSyncStore(new Store(c)).peers();
+    try (Store db = new Store(c)) {
+      return new SqliteSyncStore(db).peers();
+    }
   }
 
   /** Одна строка для хаба настроек. */
@@ -73,12 +80,39 @@ public final class PeerSync {
     return new SimpleDateFormat("d MMM, HH:mm", new Locale("ru")).format(new Date(ms));
   }
 
-  /** Обмен со всеми узлами в фоне. Без {@code force} не чаще раза в полторы минуты. */
+  /** Обмен со всеми узлами в рабочем потоке. */
   public static void runAsync(Context c, boolean force) {
     Context app = c.getApplicationContext();
-    if (!force && System.currentTimeMillis() - prefs(app).getLong(LAST, 0) < MIN_GAP_MS) return;
-    if (running) return;
-    WORKER.execute(() -> run(app, null));
+    if (running || !FOREGROUND_QUEUED.compareAndSet(false, true)) return;
+    WORKER.execute(() -> {
+      try {
+        runAutomatic(app, force);
+      } finally {
+        FOREGROUND_QUEUED.set(false);
+      }
+    });
+  }
+
+  static Future<?> runScheduled(Context context, boolean force, Consumer<Boolean> done) {
+    Context app = context.getApplicationContext();
+    return WORKER.submit(() -> done.accept(runAutomatic(app, force)));
+  }
+
+  /** Keep a network-constrained job even when Android stops the app process. */
+  static void configureBackground(Context context, boolean flush) {
+    Context app = context.getApplicationContext();
+    WORKER.execute(() -> {
+      boolean paired = !peers(app).isEmpty();
+      PeerSyncJob.configure(app, paired);
+      if (paired && flush) PeerSyncJob.enqueue(app);
+    });
+  }
+
+  private static boolean runAutomatic(Context app, boolean force) {
+    long now = SystemClock.elapsedRealtime();
+    if (!force && now - lastAttempt < AUTO_INTERVAL_MS - 1_000) return false;
+    lastAttempt = now;
+    return run(app, null).startsWith("!");
   }
 
   /**
@@ -96,28 +130,40 @@ public final class PeerSync {
     }
     WORKER.execute(
         () -> {
-          SqliteSyncStore store = new SqliteSyncStore(new Store(app));
-          if (parsed.device.equals(store.deviceId())) {
-            done.accept("Это код этого же устройства");
-            return;
+          try (Store db = new Store(app)) {
+            SqliteSyncStore store = new SqliteSyncStore(db);
+            if (parsed.device.equals(store.deviceId())) {
+              done.accept("Это код этого же устройства");
+              return;
+            }
+            SyncStore.Peer peer = new SyncStore.Peer();
+            peer.device = parsed.device;
+            peer.name = parsed.name;
+            peer.platform = "desktop";
+            peer.secret = parsed.secret;
+            peer.hosts = new ArrayList<>(parsed.hosts);
+            store.savePeer(peer);
+            String result = run(app, parsed.device);
+            if (store.peer(parsed.device) != null && result.startsWith("!")) {
+              store.deletePeer(parsed.device);
+              done.accept(result.substring(1));
+            } else {
+              PeerSyncJob.configure(app, true);
+              done.accept(result);
+            }
           }
-          SyncStore.Peer peer = new SyncStore.Peer();
-          peer.device = parsed.device;
-          peer.name = parsed.name;
-          peer.platform = "desktop";
-          peer.secret = parsed.secret;
-          peer.hosts = new ArrayList<>(parsed.hosts);
-          store.savePeer(peer);
-          String result = run(app, parsed.device);
-          if (store.peer(parsed.device) != null && result.startsWith("!")) {
-            store.deletePeer(parsed.device);
-            done.accept(result.substring(1));
-          } else done.accept(result);
         });
   }
 
   public static void forget(Context c, String device) {
-    WORKER.execute(() -> new SqliteSyncStore(new Store(c.getApplicationContext())).deletePeer(device));
+    Context app = c.getApplicationContext();
+    WORKER.execute(() -> {
+      try (Store db = new Store(app)) {
+        SqliteSyncStore sync = new SqliteSyncStore(db);
+        sync.deletePeer(device);
+        PeerSyncJob.configure(app, !sync.peers().isEmpty());
+      }
+    });
   }
 
   /**
@@ -129,8 +175,8 @@ public final class PeerSync {
     StringBuilder out = new StringBuilder();
     boolean failed = false, changed = false;
     List<Long> removed = new ArrayList<>();
-    try {
-      Store db = new Store(app);
+    List<Long> urgentCancelled = new ArrayList<>();
+    try (Store db = new Store(app)) {
       SqliteSyncStore store = new SqliteSyncStore(db);
       SyncClient client = new SyncClient(store, new AppFiles(app, db), "android");
       for (SyncStore.Peer peer : store.peers()) {
@@ -139,6 +185,7 @@ public final class PeerSync {
           SyncClient.Report r = client.sync(peer.device);
           changed |= r.stats.applied > 0;
           removed.addAll(r.stats.removed);
+          urgentCancelled.addAll(r.stats.urgentCancelled);
           if (out.length() > 0) out.append('\n');
           out.append(peer.name)
               .append(": отправлено ")
@@ -155,7 +202,7 @@ public final class PeerSync {
           out.append(e.getMessage());
         }
       }
-      if (changed) afterChanges(app, db, removed);
+      if (changed) afterChanges(app, db, removed, urgentCancelled);
     } catch (RuntimeException e) {
       failed = true;
       out.append("Сбой синхронизации: ").append(e.getMessage());
@@ -173,10 +220,12 @@ public final class PeerSync {
   }
 
   /** Напоминания и календарь следуют за заметками, пришедшими с другого устройства. */
-  private static void afterChanges(Context app, Store db, List<Long> removed) {
+  private static void afterChanges(Context app, Store db, List<Long> removed, List<Long> urgentCancelled) {
     for (long id : removed) Reminders.cancel(app, id);
-    for (Note n : db.notes()) if (n.reminder > 0) Reminders.schedule(app, n);
+    for (long id : urgentCancelled) UrgentNotifications.cancel(app, id);
+    for (Note n : db.notes()) if (n.reminder > 0 || n.important) Reminders.schedule(app, n);
     CalendarSync.runAsync(app);
+    TodayWidget.refresh(app);
   }
 
   /** Файлы картинок приложения для обмена. */

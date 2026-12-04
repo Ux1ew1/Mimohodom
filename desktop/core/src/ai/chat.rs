@@ -27,6 +27,10 @@ pub struct ChatState {
     pub usage: String,
     pub usage_chat: i64,
     pub created_note: i64,
+    pub partial: String,
+    #[serde(skip)]
+    pub partial_privacy: i64,
+    pub failed_message: i64,
 }
 
 #[derive(Debug, Default)]
@@ -119,13 +123,13 @@ pub fn prepare(
     tail: &str,
     now: i64,
 ) -> Result<Prepared> {
-    prepare_with_memory(store, query, history, model, max_tokens, guidance, images, tail, now, None)
+    prepare_with_memory(store, query, history, model, max_tokens, guidance, images, tail, now, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_with_memory(
     store: &Store, query: &str, history: &[(String, String)], model: &str, max_tokens: i64,
-    guidance: &str, images: Vec<Value>, tail: &str, now: i64, message_id: Option<i64>,
+    guidance: &str, images: Vec<Value>, tail: &str, now: i64, message_id: Option<i64>, linked: Option<&Note>,
 ) -> Result<Prepared> {
     let mut retrieval = query.to_string();
     for (role, content) in history.iter().skip(history.len().saturating_sub(4)) {
@@ -134,9 +138,9 @@ fn prepare_with_memory(
             retrieval.push_str(content);
         }
     }
-    let all = store.candidates(&retrieval, now)?;
+    let all = if let Some(note) = linked { vec![note.clone()] } else { store.candidates(&retrieval, now)? };
     let total = store.count_notes()?;
-    let selected = text::select(all, &retrieval, now);
+    let selected = if linked.is_some() { all } else { text::select(all, &retrieval, now) };
     let mut context = Vec::new();
     let mut remaining = text::MAX_CONTEXT_CHARS;
     for n in &selected {
@@ -184,7 +188,8 @@ fn prepare_with_memory(
     } else {
         messages.push(json!({"role": "user", "content": query}));
     }
-    let payload = json!({"model": model, "messages": messages, "max_tokens": max_tokens});
+    let mut payload = json!({"model": model, "messages": messages});
+    if max_tokens > 0 { payload["max_tokens"] = json!(max_tokens); }
     let hash = sha(&format!("{}{}", payload, store.revision()?));
     Ok(Prepared { payload, hash, selected, total, with_images, memory: memory_session })
 }
@@ -337,6 +342,8 @@ pub struct Settings {
     pub model: String,
     pub image_model: String,
     pub max_tokens: i64,
+    pub fallback_model: String,
+    pub stream: bool,
 }
 
 pub fn settings(app: &App) -> Settings {
@@ -344,8 +351,10 @@ pub fn settings(app: &App) -> Settings {
     let model = st.setting("ai.model").unwrap_or_default().trim().to_string();
     let image_model = st.setting("ai.imageModel").unwrap_or_default().trim().to_string();
     let max_tokens = st.setting("ai.maxTokens").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_MAX_TOKENS);
+    let fallback_model = st.setting("ai.fallbackModel").unwrap_or_default().trim().to_string();
+    let stream = st.setting("ai.stream").as_deref() == Some("1");
     drop(st);
-    Settings { key: app.keys.read(), model, image_model, max_tokens }
+    Settings { key: app.keys.read(), model, image_model, max_tokens, fallback_model, stream }
 }
 
 fn read_b64(app: &App, name: &str) -> Result<String> {
@@ -354,33 +363,73 @@ fn read_b64(app: &App, name: &str) -> Result<String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
+fn stream_preview(mut raw: &str) -> String {
+    let mut visible = String::new();
+    while let Some((text, marker)) = raw.split_once("[[") {
+        visible.push_str(text);
+        // Ссылки появятся в окончательном ответе с проверенными источниками.
+        let Some((id, rest)) = marker.strip_prefix("note:").and_then(|link| link.split_once("]]")) else {
+            return visible;
+        };
+        if id.is_empty() || !id.bytes().all(|c| c.is_ascii_digit()) {
+            return visible;
+        }
+        raw = rest;
+    }
+    visible.push_str(raw.trim_end_matches('['));
+    visible
+}
+
 /// Отправляет сообщение в фоне. Повторная отправка того же текста после ошибки не дублирует его.
 pub fn send(app: &Arc<App>, chat: i64, query: String, images: Vec<String>) -> Result<()> {
-    let cfg = settings(app);
+    start(app, chat, query, images, false)
+}
+
+pub fn retry(app: &Arc<App>, chat: i64) -> Result<()> {
+    start(app, chat, String::new(), Vec::new(), true)
+}
+
+fn start(app: &Arc<App>, chat: i64, query: String, images: Vec<String>, fallback: bool) -> Result<()> {
+    let mut cfg = settings(app);
+    let mut state = app.chat.lock().unwrap();
+    if state.running != 0 {
+        return Err(anyhow!("Дождитесь ответа на предыдущее сообщение"));
+    }
+    let store = app.store.lock().unwrap();
+    if !store.chat_exists(chat)? { return Err(anyhow!("Чат удалён")); }
+    let chosen = store.setting(&store.chat_model_key(chat)?).unwrap_or_default();
+    let override_model = if fallback && !cfg.fallback_model.is_empty() { cfg.fallback_model.clone() } else { chosen };
+    if !override_model.is_empty() {
+        cfg.model = override_model.clone();
+        cfg.image_model = override_model;
+    }
     if cfg.key.is_empty() || cfg.model.is_empty() {
         return Err(anyhow!("Укажите ключ Polza.AI и модель в настройках ИИ."));
     }
+    let mut retry_id = None;
+    let (query, images) = if fallback {
+        let last = store.messages(chat)?.pop().filter(|last|
+            state.error_chat == chat && last.role == "user" && last.id == state.failed_message)
+            .ok_or_else(|| anyhow!("Сообщение для повтора изменилось"))?;
+        retry_id = Some(last.id);
+        text::split(&last.body)
+    } else { (query, images) };
+    drop(store);
     let images: Vec<String> = images.into_iter().filter(|n| crate::policy::safe_file_name(n)).take(text::MAX_ATTACH).collect();
     let query = if query.trim().is_empty() && !images.is_empty() { NOTE_QUERY.to_string() } else { query.trim().to_string() };
     if query.is_empty() {
         return Err(anyhow!("Напишите сообщение"));
     }
-    {
-        let mut s = app.chat.lock().unwrap();
-        if s.running != 0 {
-            return Err(anyhow!("Дождитесь ответа на предыдущее сообщение"));
-        }
-        if !app.store.lock().unwrap().chat_exists(chat)? {
-            return Err(anyhow!("Чат удалён"));
-        }
-        s.running = chat;
-        s.error.clear();
-        s.error_chat = 0;
-        s.usage.clear();
-    }
+    state.running = chat;
+    state.error.clear();
+    state.error_chat = 0;
+    state.usage.clear();
+    state.partial.clear();
+    state.failed_message = 0;
+    drop(state);
     let app = app.clone();
     std::thread::spawn(move || {
-        let result = run(&app, chat, &query, &images, &cfg);
+        let result = run(&app, chat, &query, &images, &cfg, retry_id);
         let mut s = app.chat.lock().unwrap();
         match result {
             Ok((usage, created)) => {
@@ -401,31 +450,36 @@ pub fn send(app: &Arc<App>, chat: i64, query: String, images: Vec<String>) -> Re
                 s.error_chat = chat;
             }
         }
+        s.partial.clear();
         s.running = 0;
     });
     Ok(())
 }
 
-fn run(app: &Arc<App>, chat: i64, query: &str, images: &[String], cfg: &Settings) -> Result<(String, i64)> {
+fn run(app: &Arc<App>, chat: i64, query: &str, images: &[String], cfg: &Settings, retry_id: Option<i64>) -> Result<(String, i64)> {
     let now = now_ms();
     let stored = text::attach(query, images);
     let fresh = !images.is_empty();
-    let (history, current, message_id) = {
+    let (history, current, message_id, linked_note, privacy) = {
         let st = app.store.lock().unwrap();
         let linked: String = st.conn.query_row("SELECT linked_note_uid FROM chats WHERE id=?1",
             [chat], |r| r.get(0))?;
-        if !linked.is_empty() {
+        let linked_note = if !linked.is_empty() {
             let note = st.note_by_uid(&linked)?;
-            if !note.map(|n| st.ai_allowed(n.id).unwrap_or(false)).unwrap_or(false) {
+            if !note.as_ref().map(|n| st.ai_allowed(n.id).unwrap_or(false)).unwrap_or(false) {
                 anyhow::bail!("Заметка недоступна для обсуждения с ИИ.");
             }
-        }
+            note
+        } else { None };
         let mut history: Vec<Message> = st.messages(chat)?;
         let mut current = stored.clone();
         let retry = history.last().map(|last| {
             last.role == "user" && (last.body == stored || (!fresh && text::split(&last.body).0 == query))
         });
-        let message_id = if retry == Some(true) {
+        if retry_id.is_some() && history.last().map(|message| message.id) != retry_id {
+            anyhow::bail!("Сообщение для повтора изменилось");
+        }
+        let message_id = if retry_id.is_some() || retry == Some(true) {
             let previous = history.pop().expect("retry has the previous message");
             current = previous.body;
             previous.id
@@ -433,10 +487,10 @@ fn run(app: &Arc<App>, chat: i64, query: &str, images: &[String], cfg: &Settings
             st.add_message(chat, "user", &stored, &[], None)?
         };
         history.retain(|turn| turn.sources.as_array().map(|sources|
-            sources.iter().all(|source| st.ai_allowed(source["id"].as_i64().unwrap_or(0))
-                .unwrap_or(false))).unwrap_or(true));
-        (history, current, message_id)
+            st.ai_sources_allowed(sources).unwrap_or(false)).unwrap_or(true));
+        (history, current, message_id, linked_note, st.privacy_revision()?)
     };
+    app.chat.lock().unwrap().failed_message = message_id;
     let mut contents: Vec<&str> = history.iter().map(|m| m.body.as_str()).collect();
     contents.push(&current);
     let chat_images = text::all_images(contents);
@@ -450,11 +504,14 @@ fn run(app: &Arc<App>, chat: i64, query: &str, images: &[String], cfg: &Settings
         for n in &current_images {
             encoded.push(read_b64(app, n)?);
         }
-        let payload = vision_payload(&vision_model, &encoded, query, now);
+        let mut payload = vision_payload(&vision_model, &encoded, query, now);
+        if cfg.max_tokens <= 0 { payload.as_object_mut().unwrap().remove("max_tokens"); }
+        app.store.lock().unwrap().require_privacy_revision(privacy)?;
         let response = polza::complete(&base, &cfg.key, &payload, 180)?;
         let raw = response.pointer("/choices/0/message/content").and_then(|c| c.as_str()).unwrap_or("");
         let result = vision_parse(raw, now)?;
         let st = app.store.lock().unwrap();
+        st.require_privacy_revision(privacy)?;
         if !st.chat_exists(chat)? {
             return Err(anyhow!("Чат удалён"));
         }
@@ -486,10 +543,15 @@ fn run(app: &Arc<App>, chat: i64, query: &str, images: &[String], cfg: &Settings
     // Чат, который начал помощник вопросом о планах: ведёт его как собеседник и сам записывает итог.
     let assistant_chat = app.store.lock().unwrap().chat_kind(chat) == 1;
     let guidance = if assistant_chat { format!("{}\n{}", super::checkin::follow_up(), guidance) } else { guidance };
+    let command = !assistant_chat && linked_note.is_none() && chat_images.is_empty() && crate::commands::requested(query);
+    let guidance = if command { crate::commands::GUIDANCE.to_owned() } else { guidance };
+    let guidance = if linked_note.is_some() {
+        format!("Обсуждается одна открытая заметка. Если пользователь просит её изменить, предложи новый полный текст и заголовок через блок [[draft]]. Пользователь применит правку кнопкой. {guidance}")
+    } else { guidance };
     let visible: HashSet<String> = picked.iter().cloned().collect();
     let clean: Vec<(String, String)> = history.iter().map(|m| (m.role.clone(), text::for_model(&m.body, &chat_images, &visible))).collect();
     let model = if picked.is_empty() { cfg.model.clone() } else { vision_model };
-    let max_tokens = if picked.is_empty() {
+    let max_tokens = if cfg.max_tokens <= 0 { 0 } else if picked.is_empty() {
         if text::reminders_wants(query) { cfg.max_tokens.max(3000) } else { cfg.max_tokens }
     } else {
         text::answer_tokens(cfg.max_tokens)
@@ -497,23 +559,35 @@ fn run(app: &Arc<App>, chat: i64, query: &str, images: &[String], cfg: &Settings
     let tail = if picked.is_empty() { "" } else { text::question_hint() };
     let (prepared, cached) = {
         let st = app.store.lock().unwrap();
+        st.require_privacy_revision(privacy)?;
         let p = prepare_with_memory(&st, query, &clean, &model, max_tokens, &guidance, parts,
-            tail, now, chat_images.is_empty().then_some(message_id))?;
+            tail, now, (chat_images.is_empty() && linked_note.is_none()).then_some(message_id), linked_note.as_ref())?;
         let c = st.cached(&p.hash)?;
         (p, c)
     };
+    let timeout = if prepared.with_images { 180 } else { 60 };
     let (response, was_cached) = match cached.and_then(|c| serde_json::from_str::<Value>(&c).ok()) {
         Some(v) => (v, true),
-        None => (polza::complete(&base, &cfg.key, &prepared.payload, if prepared.with_images { 180 } else { 60 })?, false),
+        None if cfg.stream && !command => (polza::stream(&base, &cfg.key, &prepared.payload, timeout, |raw| {
+            let mut state = app.chat.lock().unwrap();
+            let st = app.store.lock().unwrap();
+            st.require_privacy_revision(privacy)?;
+            anyhow::ensure!(st.chat_exists(chat)?, "Чат удалён");
+            let public = stream_preview(raw);
+            if public != state.partial {
+                state.partial = public;
+                state.partial_privacy = privacy;
+            }
+            Ok(())
+        })?, false),
+        None => (polza::complete(&base, &cfg.key, &prepared.payload, timeout)?, false),
     };
     let mut answer = finish(&prepared, &response, was_cached, now)?;
     if !picked.is_empty() {
         answer.usage = format!("{} · ИИ видит картинок чата: {} из {}", answer.usage, picked.len(), chat_images.len());
     }
     let st = app.store.lock().unwrap();
-    if !was_cached {
-        st.cache(&prepared.hash, &response.to_string())?;
-    }
+    st.require_privacy_revision(privacy)?;
     if !st.chat_exists(chat)? {
         return Ok((answer.usage, 0));
     }
@@ -529,18 +603,29 @@ fn run(app: &Arc<App>, chat: i64, query: &str, images: &[String], cfg: &Settings
             answer.sources.push(json!({"id":n.id,"title":n.title,"contextOnly":true}));
         }
     }
-    for source in history.iter().rev().take(6).filter_map(|turn| turn.sources.as_array()).flatten() {
+    for source in history.iter().filter_map(|turn| turn.sources.as_array()).flatten() {
         if let Some(id) = source["id"].as_i64() {
-            if known.insert(id) && st.ai_allowed(id)? {
+            if !st.ai_allowed(id)? {
+                anyhow::bail!("Доступ к источникам изменился. Повторите запрос.");
+            }
+            if known.insert(id) {
                 answer.sources.push(json!({"id":id,"title":source["title"],"contextOnly":true}));
             }
         }
+    }
+    if !was_cached {
+        st.cache(&prepared.hash, &response.to_string())?;
     }
     for (id, revision, meta) in &answer.metadata_updates {
         st.apply_metadata(*id, *revision, meta)?;
     }
     let mut created = 0;
-    if let (Some(draft), true) = (answer.draft.clone(), assistant_chat || text::wants_note(query)) {
+    if let (Some(note), Some(draft)) = (&linked_note, answer.draft.as_mut()) {
+        draft["kind"] = json!("linked_edit");
+        draft["uid"] = json!(note.uid);
+        draft["revision"] = json!(note.sync_ts);
+    }
+    if let (Some(draft), true) = (answer.draft.clone(), assistant_chat && linked_note.is_none()) {
         let title = draft["title"].as_str().unwrap_or("").to_string();
         let note = st.save_note(&SaveInput { title: title.clone(), body: draft["body"].as_str().unwrap_or("").to_string(), lead: -1, ..Default::default() })?;
         st.apply_metadata(note.id, note.updated, &draft["metadata"])?;
@@ -549,7 +634,12 @@ fn run(app: &Arc<App>, chat: i64, query: &str, images: &[String], cfg: &Settings
         answer.text.push_str(&format!("\n\nЗаметка создана [[note:{}]].", note.id));
         answer.draft = None;
     }
-    let extra = answer.reminders.clone().or(answer.draft.clone());
+    let extra = if command {
+        let raw = response.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or("");
+        let draft = crate::commands::preview(raw,&prepared.selected,&st.device()?.0,now_ms());
+        answer.text = if draft.is_some() { "Проверьте изменения и выберите заметки." } else { "Ничего не изменено. Уточните заметки и действие." }.into();
+        draft
+    } else { answer.reminders.clone().or(answer.draft.clone()) };
     let tx = st.conn.unchecked_transaction()?;
     st.add_message(chat, "assistant", &answer.text, &answer.sources, extra.as_ref())?;
     if let Some(session) = &prepared.memory {
@@ -566,6 +656,13 @@ fn run(app: &Arc<App>, chat: i64, query: &str, images: &[String], cfg: &Settings
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_omits_pending_links_and_service_blocks() {
+        assert_eq!(stream_preview("Есть ["), "Есть ");
+        assert_eq!(stream_preview("Есть [[note:3]] и список."), "Есть  и список.");
+        assert_eq!(stream_preview("Ответ. [[agent_memory]]секрет"), "Ответ. ");
+    }
 
     #[test]
     fn prompt_and_finish() {

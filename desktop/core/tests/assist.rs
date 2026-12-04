@@ -70,6 +70,50 @@ fn last_log(st: &Value) -> String {
 }
 
 #[test]
+fn incognito_change_during_review_discards_the_response() {
+    let app = App::open_memory(&temp("incognito-review")).unwrap();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    *app.ai_base.lock().unwrap() = format!("http://{}/api", server.server_addr().to_ip().unwrap());
+    dispatch(&app, "ai_key_set", json!({"key": "test-key"})).unwrap();
+    dispatch(&app, "setting_set", json!({"key": "ai.model", "value": "test/model"})).unwrap();
+    let folder = dispatch(&app, "create_folder", json!({"name":"Личное"})).unwrap();
+    let n = dispatch(&app, "save_note", json!({"body":"секретный маршрут", "folder":folder})).unwrap();
+    assert_eq!(dispatch(&app, "related_notes", json!({"query":"маршрут"})).unwrap()[0]["id"], n["id"]);
+
+    dispatch(&app, "assist_review", json!({})).unwrap();
+    let mut request = server.recv_timeout(Duration::from_secs(5)).unwrap().expect("запрос на проверку");
+    let mut body = String::new();
+    request.as_reader().read_to_string(&mut body).unwrap();
+    assert!(body.contains("секретный маршрут"));
+    dispatch(&app, "folder_incognito", json!({"id":folder,"on":true})).unwrap();
+    assert_eq!(dispatch(&app, "related_notes", json!({"query":"маршрут"})).unwrap(), json!([]));
+    assert_eq!(dispatch(&app, "notes", json!({"query":"маршрут"})).unwrap()[0]["id"], n["id"]);
+    assert!(dispatch(&app, "note_chat", json!({"id":n["id"]})).is_err());
+    dispatch(&app, "folder_incognito", json!({"id":folder,"on":false})).unwrap();
+    let (_, response) = reply(r#"{"notes":[{"id":1,"title":"Новое название"}],"suggestions":[]}"#);
+    request.respond(tiny_http::Response::from_string(response.to_string())).unwrap();
+
+    let state = wait_idle(&app);
+    assert!(last_log(&state).contains("инкогнито"));
+    assert_eq!(dispatch(&app, "note", json!({"id":n["id"]})).unwrap()["title"], n["title"]);
+}
+
+#[test]
+fn plan_preview_leaves_the_note_untouched_and_rejects_an_old_revision() {
+    let (app, seen) = setup("plan-preview", vec![reply(r#"{"nodes":[{"text":"Билеты","who":"Ира"}]}"#)]);
+    let n = dispatch(&app, "save_note", json!({"body":"Подготовить поездку"})).unwrap();
+    let args = json!({"id":n["id"],"stamp":n["sync_ts"],"checklist":true});
+    let result = dispatch(&app, "plan_preview", args.clone()).unwrap();
+    assert_eq!(result["stamp"], n["sync_ts"]);
+    assert_eq!(result["plan"]["nodes"][0]["k"], "item");
+    let original = dispatch(&app, "note", json!({"id":n["id"]})).unwrap();
+    assert!(original["plan"].is_null());
+    dispatch(&app, "save_note", json!({"id":n["id"],"body":"Поездка перенесена"})).unwrap();
+    assert!(dispatch(&app, "plan_preview", args).is_err());
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn review_suggestions_stack_and_summary() {
     let when = chrono::Local::now() + chrono::Duration::days(4);
     let at = when.format("%Y-%m-%dT10:00:00%:z").to_string();

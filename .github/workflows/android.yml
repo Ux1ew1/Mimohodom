@@ -7,6 +7,10 @@ on:
         description: Publish the signed Android APK to GitHub Releases
         type: boolean
         default: false
+      publish_desktop:
+        description: Publish a signed desktop update for Windows and macOS
+        type: boolean
+        default: false
   push:
     branches: [main]
   pull_request:
@@ -165,6 +169,7 @@ jobs:
       matrix:
         os: [windows-2022, macos-14]
     env:
+      PUBLISH_DESKTOP: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_desktop && github.ref == 'refs/heads/main' && github.repository == 'Ux1ew1/Mimohodom' }}
       SIGN_WIN: ${{ secrets.WINDOWS_CERTIFICATE != '' }}
       SIGN_MAC: ${{ secrets.APPLE_CERTIFICATE != '' }}
     defaults:
@@ -175,6 +180,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install both macOS targets
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -184,17 +192,51 @@ jobs:
         run: cargo test -p mimo-core
       - name: Install Tauri CLI
         run: npm ci
+      - name: Configure the desktop update channel
+        shell: pwsh
+        env:
+          DESKTOP_UPDATER_PUBLIC_KEY: ${{ vars.DESKTOP_UPDATER_PUBLIC_KEY }}
+          DESKTOP_UPDATER_KEY_READY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          $cfg = @{}
+          if ($env:PUBLISH_DESKTOP -eq 'true') {
+            if (!$env:DESKTOP_UPDATER_PUBLIC_KEY -or $env:DESKTOP_UPDATER_KEY_READY -ne 'true') {
+              throw "Set DESKTOP_UPDATER_PUBLIC_KEY and TAURI_SIGNING_PRIVATE_KEY"
+            }
+            if ($env:RUNNER_OS -eq 'macOS' -and $env:SIGN_MAC -ne 'true') {
+              throw "Configure Apple signing and notarization before publishing desktop updates"
+            }
+            $cfg = @{
+              bundle = @{ createUpdaterArtifacts = $true }
+              plugins = @{ updater = @{
+                pubkey = $env:DESKTOP_UPDATER_PUBLIC_KEY
+                requireSignedVersion = $true
+                endpoints = @("https://github.com/Ux1ew1/Mimohodom/releases/download/desktop-updates/latest.json")
+              } }
+            }
+          }
+          $cfg | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $env:RUNNER_TEMP 'desktop-update.json') -Encoding utf8
       # Подпись включается секретами репозитория; без них собирается неподписанный установщик.
       # Windows: WINDOWS_CERTIFICATE (файл .pfx в base64) и WINDOWS_CERTIFICATE_PASSWORD.
       # macOS: APPLE_CERTIFICATE (.p12 в base64), APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY,
       # APPLE_ID, APPLE_PASSWORD (пароль приложения), APPLE_TEAM_ID — Tauri сам подписывает и нотаризует.
       - name: Build installer (unsigned)
-        if: ${{ (matrix.os == 'windows-2022' && env.SIGN_WIN != 'true') || (matrix.os == 'macos-14' && env.SIGN_MAC != 'true') }}
-        run: npx tauri build
+        if: matrix.os == 'windows-2022' && env.SIGN_WIN != 'true'
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ env.PUBLISH_DESKTOP == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ env.PUBLISH_DESKTOP == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+        run: npx tauri build --bundles nsis --config (Join-Path $env:RUNNER_TEMP 'desktop-update.json')
+      - name: Build universal macOS installer (unsigned)
+        if: runner.os == 'macOS' && env.SIGN_MAC != 'true'
+        shell: pwsh
+        run: npx tauri build --target universal-apple-darwin --config (Join-Path $env:RUNNER_TEMP 'desktop-update.json')
       - name: Build installer (signed, Windows)
         if: ${{ matrix.os == 'windows-2022' && env.SIGN_WIN == 'true' }}
         shell: pwsh
         env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ env.PUBLISH_DESKTOP == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ env.PUBLISH_DESKTOP == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: |
@@ -205,24 +247,67 @@ jobs:
           Remove-Item $pfx
           $cfg = Join-Path $env:RUNNER_TEMP 'sign.json'
           @{ bundle = @{ windows = @{ certificateThumbprint = $cert.Thumbprint; digestAlgorithm = 'sha256'; timestampUrl = 'http://timestamp.digicert.com' } } } | ConvertTo-Json -Depth 5 | Set-Content -Path $cfg -Encoding utf8
-          npx tauri build --config $cfg
+          npx tauri build --bundles nsis --config (Join-Path $env:RUNNER_TEMP 'desktop-update.json') --config $cfg
       - name: Build installer (signed and notarized, macOS)
         if: ${{ matrix.os == 'macos-14' && env.SIGN_MAC == 'true' }}
         env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ env.PUBLISH_DESKTOP == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ env.PUBLISH_DESKTOP == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: npx tauri build
+        shell: pwsh
+        run: |
+          if ($env:PUBLISH_DESKTOP -eq 'true' -and (!$env:APPLE_SIGNING_IDENTITY -or !$env:APPLE_ID -or !$env:APPLE_PASSWORD -or !$env:APPLE_TEAM_ID)) {
+            throw "Configure Apple signing identity and notarization credentials"
+          }
+          npx tauri build --target universal-apple-darwin --config (Join-Path $env:RUNNER_TEMP 'desktop-update.json')
       - name: Upload installers
         uses: actions/upload-artifact@v4
         with:
           name: mimohodom-desktop-${{ matrix.os }}-${{ github.run_number }}
           path: |
             desktop/target/release/bundle/nsis/*.exe
-            desktop/target/release/bundle/msi/*.msi
-            desktop/target/release/bundle/dmg/*.dmg
+            desktop/target/release/bundle/nsis/*.sig
+            desktop/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+            desktop/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz
+            desktop/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz.sig
           if-no-files-found: error
           retention-days: 14
+
+  publish-desktop:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_desktop && github.ref == 'refs/heads/main' && github.repository == 'Ux1ew1/Mimohodom'
+    needs: desktop
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mimohodom-desktop-*-${{ github.run_number }}
+          path: desktop-artifacts
+      - name: Publish desktop packages and update manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=desktop-updates
+          if gh release view "$tag" > /dev/null 2>&1; then
+            if [ "$(gh release view "$tag" --json assets --jq 'any(.assets[]; .name == "latest.json")')" = true ]; then
+              gh release download "$tag" --pattern latest.json --output previous-desktop.json
+            fi
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --latest=false --title "Мимоходом для Windows и macOS" --notes "Установщики и подписанные обновления настольной версии."
+          fi
+          node desktop/scripts/update-manifest.cjs desktop-artifacts desktop-release previous-desktop.json
+          gh release upload "$tag" desktop-release/*.exe desktop-release/*.app.tar.gz desktop-release/*.dmg --clobber
+          gh release upload "$tag" desktop-release/latest.json --clobber

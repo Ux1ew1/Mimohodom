@@ -14,7 +14,8 @@ public final class SemanticEmbeddingTest {
     return new Note(id, title, body, 1000, id * 1000, 0);
   }
 
-  public static void main(String[] args) {
+  public static void main(String[] args) throws java.io.IOException {
+    if (args.length > 0) compareDesktopCorpus(args[0]);
     float[] vacation = SemanticEmbedding.embed("что я записывал про отпуск");
     float[] sea = SemanticEmbedding.embed("Поездка\nК морю в июле");
     float[] repair = SemanticEmbedding.embed("Ремонт\nПлитка и сантехника");
@@ -60,5 +61,29 @@ public final class SemanticEmbeddingTest {
     check(DuplicateFinder.find(List.of(original, copy), now, 30).groups.isEmpty(),
         "last-month window uses note creation date");
     System.out.println("PASS: " + count + " semantic checks");
+  }
+
+  private static void compareDesktopCorpus(String path) throws java.io.IOException {
+    List<Note> notes = new ArrayList<>();
+    for (String line : java.nio.file.Files.readAllLines(java.nio.file.Path.of(path))) {
+      String[] parts = line.split("\t");
+      if ("note".equals(parts[0])) {
+        notes.add(note(Long.parseLong(parts[1]), parts[2], parts[3]));
+        continue;
+      }
+      float[] question = SemanticEmbedding.embed(parts[1]);
+      List<Note> ranked = new ArrayList<>();
+      for (Note candidate : notes) {
+        candidate.semanticScore = SemanticEmbedding.similarity(question,
+            SemanticEmbedding.embed(SemanticEmbedding.text(candidate)));
+        if (candidate.semanticScore >= SemanticEmbedding.MIN_SCORE) ranked.add(candidate);
+      }
+      ranked.sort(Comparator.<Note>comparingDouble(n -> n.semanticScore).reversed()
+          .thenComparing(Comparator.<Note>comparingLong(n -> n.updated).reversed()));
+      String actual = ranked.stream().map(n -> Long.toString(n.id))
+          .collect(java.util.stream.Collectors.joining(","));
+      System.out.println(parts[1] + " => " + actual);
+      if (parts.length > 2) check(actual.equals(parts[2]), "semantic parity for " + parts[1]);
+    }
   }
 }

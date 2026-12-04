@@ -13,7 +13,7 @@ use crate::app::App;
 use crate::store::{now_ms, Note, Store};
 use anyhow::Result;
 use chrono::{DateTime, Duration, LocalResult, Months, NaiveDateTime, TimeZone, Timelike};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -21,6 +21,7 @@ use std::sync::Arc;
 pub const MISSED_GRACE_MS: i64 = 60_000;
 pub const MISSED_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 pub const LEADS: [i64; 11] = [0, 5, 10, 15, 30, 60, 120, 1440, 2880, 4320, 10080];
+const URGENT_LEADS: [i64; 5] = [1440, 720, 180, 60, 15];
 pub const TOMORROW_HOUR: u32 = 9;
 pub const SNOOZE_10_MIN: i64 = 0;
 pub const SNOOZE_HOUR: i64 = 1;
@@ -44,6 +45,7 @@ pub struct Notice {
     pub text: String,
     pub reminder: i64,
     pub snoozed: bool,
+    pub urgent: bool,
 }
 
 // ---------- чистые правила ----------
@@ -64,6 +66,10 @@ pub fn lead_for(note_lead: i64, default: i64) -> i64 {
     } else {
         clean_lead(default)
     }
+}
+
+pub fn clean_urgent_lead(lead: i64) -> i64 {
+    if URGENT_LEADS.contains(&lead) { lead } else { -1 }
 }
 
 pub fn trigger(reminder: i64, lead_minutes: i64) -> i64 {
@@ -230,7 +236,7 @@ fn notice<Tz: TimeZone>(n: &Note, event: i64, now: i64, snoozed: bool, tz: &Tz) 
     let line = event_line(event, now, snoozed, tz);
     let body = snippet(&n.body);
     let title = if n.title.trim().is_empty() { "Напоминание".to_string() } else { n.title.clone() };
-    Notice { id: n.id, title, text: if body.is_empty() || body == n.title { line } else { format!("{}\n{}", line, body) }, reminder: event, snoozed }
+    Notice { id: n.id, title, text: if body.is_empty() || body == n.title { line } else { format!("{}\n{}", line, body) }, reminder: event, snoozed, urgent: false }
 }
 
 // ---------- состояние в настройках ----------
@@ -275,11 +281,25 @@ pub fn run_due<Tz: TimeZone>(st: &Store, now: i64, tz: &Tz) -> Result<Vec<Notice
     let first_run = saved_last.is_none();
     let last = saved_last.unwrap_or(now);
     let lead_default = default_lead(st);
+    let urgent_on = st.setting("urgent.enabled").as_deref() == Some("1");
+    let urgent_default = st.setting("urgent.lead").and_then(|v| v.parse().ok())
+        .filter(|v| URGENT_LEADS.contains(v)).unwrap_or(URGENT_LEADS[0]);
     let mut out = Vec::new();
     let mut known = HashSet::new();
 
     for n in st.reminder_notes(now - MISSED_WINDOW_MS)? {
         known.insert(n.id);
+        let urgent_lead = if n.urgent_lead == -1 { urgent_default } else { n.urgent_lead };
+        if urgent_on && n.important && now < n.reminder && trigger(n.reminder, urgent_lead) <= now
+            && get_i64(st, "urgent.delivered.", n.id) != Some(n.reminder)
+        {
+            put(st, "urgent.delivered.", n.id, &n.reminder.to_string())?;
+            let mut notice = notice(&n, n.reminder, now, false, tz);
+            notice.title = format!("Важно · {}", notice.title);
+            notice.text = format!("Срок сдачи · {}", date_label(n.reminder, tz));
+            notice.urgent = true;
+            out.push(notice);
+        }
         let trig = trigger(n.reminder, lead_for(n.lead, lead_default));
         let mut delivered = get_i64(st, "rem.d.", n.id) == Some(n.reminder);
         if !delivered {
@@ -297,7 +317,11 @@ pub fn run_due<Tz: TimeZone>(st: &Store, now: i64, tz: &Tz) -> Result<Vec<Notice
             }
         }
         if delivered && n.repeat != 0 && advance_due(n.reminder, now) {
-            let next = next_occurrence(n.reminder, n.repeat, now, tz);
+            let next = if n.repeat == 5 {
+                listed_times(st, &n)?.into_iter().find(|t| *t > now.max(n.reminder)).unwrap_or(n.reminder)
+            } else {
+                next_occurrence(n.reminder, n.repeat, now, tz)
+            };
             if next > n.reminder {
                 st.advance_reminder(n.id, n.reminder, next)?;
             }
@@ -310,7 +334,7 @@ pub fn run_due<Tz: TimeZone>(st: &Store, now: i64, tz: &Tz) -> Result<Vec<Notice
         let Some((event, at)) = decode_snooze(&v) else { st.delete_setting(&k)?; continue };
         let Some(n) = st.note(id)? else { st.delete_setting(&k)?; continue };
         // Событие перенесли на другом устройстве: отложенное оповещение относилось к старому времени.
-        if n.repeat == 0 && n.reminder != event {
+        if n.important_done || st.is_trashed(id)? || (n.repeat == 0 && n.reminder != event) {
             st.delete_setting(&k)?;
             continue;
         }
@@ -338,16 +362,21 @@ pub fn run_due<Tz: TimeZone>(st: &Store, now: i64, tz: &Tz) -> Result<Vec<Notice
 /// После сохранения заметки: если событие перенесли, убрали или сменили повтор, снимает отложенное
 /// оповещение и закрывает показанное; правка одного текста их не трогает.
 pub fn on_saved(st: &Store, before: Option<&Note>, after: &Note) -> Result<()> {
-    if before.map(|b| b.reminder != after.reminder || b.repeat != after.repeat).unwrap_or(true) {
-        clear(st, "rem.s.", after.id)?;
-        clear(st, "rem.a.", after.id)?;
+    if before.map(|b| b.reminder != after.reminder || b.repeat != after.repeat
+        || b.important_done != after.important_done).unwrap_or(true) {
+        on_completion_changed(st, after.id)?;
     }
     Ok(())
 }
 
+pub fn on_completion_changed(st: &Store, id: i64) -> Result<()> {
+    clear(st, "rem.s.", id)?;
+    clear(st, "rem.a.", id)
+}
+
 /// При удалении заметки.
 pub fn on_deleted(st: &Store, id: i64) -> Result<()> {
-    for p in ["rem.d.", "rem.s.", "rem.a."] {
+    for p in ["rem.d.", "rem.s.", "rem.a.", "urgent.delivered."] {
         clear(st, p, id)?;
     }
     Ok(())
@@ -361,7 +390,7 @@ pub fn active<Tz: TimeZone>(st: &Store, now: i64, tz: &Tz) -> Result<Vec<Value>>
         let Some(n) = st.note(id)? else { continue };
         let snoozed = st.setting(&format!("rem.s.{}", id)).is_some();
         // Отложенное не считается сработавшим; перенесённое на другом устройстве событие — тоже.
-        if snoozed || (n.repeat == 0 && n.reminder != event) {
+        if n.important_done || snoozed || (n.repeat == 0 && n.reminder != event) {
             continue;
         }
         list.push(json!({
@@ -378,6 +407,7 @@ pub fn active<Tz: TimeZone>(st: &Store, now: i64, tz: &Tz) -> Result<Vec<Value>>
 /// Откладывает оповещение, не меняя время самого события; возвращает время нового оповещения.
 pub fn snooze<Tz: TimeZone>(st: &Store, id: i64, kind: i64, now: i64, tz: &Tz) -> Result<i64> {
     let Some(n) = st.note(id)? else { return Ok(0) };
+    if n.important_done || st.is_trashed(id)? { return Ok(0); }
     let event = get_i64(st, "rem.a.", id).unwrap_or(n.reminder);
     let at = snooze_at(kind, now, tz);
     put(st, "rem.s.", id, &format!("{}|{}", event, at))?;
@@ -390,15 +420,121 @@ pub fn dismiss(st: &Store, id: i64) -> Result<()> {
 }
 
 /// События календаря в окне `[from, to)` по порядку времени.
+fn listed_times(st: &Store, n: &Note) -> Result<Vec<i64>> {
+    let (_, raw) = st.note_details(n.id)?;
+    let mut dates = vec![n.reminder];
+    if let Some(raw) = raw {
+        dates.extend(raw.trim_matches(|c| c == '[' || c == ']').split(',')
+            .filter_map(|s| s.trim().parse::<i64>().ok()).filter(|t| *t >= n.reminder));
+    }
+    dates.sort_unstable();
+    dates.dedup();
+    dates.truncate(40);
+    Ok(dates)
+}
+
+const LAST_MOVE: &str = "today.last_move";
+
+#[derive(Deserialize, Serialize, PartialEq)]
+struct Schedule {
+    at: i64,
+    repeat: i64,
+    times: Option<String>,
+}
+
+impl Schedule {
+    fn read(st: &Store, note: &Note) -> Result<Self> {
+        Ok(Self { at: note.reminder, repeat: note.repeat, times: st.note_details(note.id)?.1 })
+    }
+
+    fn write(&self, st: &Store, note: &Note) -> Result<i64> {
+        let (ts, seq) = st.stamp()?;
+        st.conn.execute("UPDATE notes SET reminder=?2,reminder_times=?3,sync_ts=?4,sync_seq=?5,sync_from='' WHERE id=?1",
+            rusqlite::params![note.id, self.at, self.times, ts, seq])?;
+        on_completion_changed(st, note.id)?;
+        Ok(ts)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct LastMove {
+    id: i64,
+    stamp: i64,
+    target: i64,
+    before: Schedule,
+    after: Schedule,
+}
+
+pub fn move_event<Tz: TimeZone>(st: &Store, id: i64, stamp: i64, occurrence: i64, target: i64, now: i64, tz: &Tz) -> Result<()> {
+    anyhow::ensure!(target > now && target != occurrence, "Выберите другое будущее время");
+    let tx = st.conn.unchecked_transaction()?;
+    let note = st.note(id)?.ok_or_else(|| anyhow::anyhow!("Заметка удалена"))?;
+    anyhow::ensure!(st.ai_allowed(id)? && note.sync_ts == stamp && !note.important_done,
+        "Расписание изменилось. Обновите список.");
+    let before = Schedule::read(st, &note)?;
+    let after = if note.repeat == 5 {
+        let mut dates = listed_times(st, &note)?;
+        anyhow::ensure!(!dates.contains(&target), "Это время уже есть в заметке");
+        let index = dates.iter().position(|v| *v == occurrence)
+            .ok_or_else(|| anyhow::anyhow!("Расписание изменилось"))?;
+        dates[index] = target;
+        dates.sort_unstable();
+        let next = dates.iter().copied().find(|v| *v > now).unwrap_or(target);
+        Schedule { at: next, repeat: note.repeat, times: Some(json!(dates).to_string()) }
+    } else {
+        let found = occurrences(note.reminder, note.repeat, occurrence, occurrence.saturating_add(1), tz, 1);
+        anyhow::ensure!(found.contains(&occurrence), "Расписание изменилось");
+        Schedule { at: target, repeat: note.repeat, times: before.times.clone() }
+    };
+    let stamp = after.write(st, &note)?;
+    st.set_setting(LAST_MOVE, &serde_json::to_string(&LastMove { id, stamp, target, before, after })?)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn current_move(st: &Store) -> Result<Option<(LastMove, Note)>> {
+    let Some(raw) = st.setting(LAST_MOVE) else { return Ok(None); };
+    let last: LastMove = serde_json::from_str(&raw)?;
+    let Some(note) = st.note(last.id)? else { return Ok(None); };
+    if !st.ai_allowed(last.id)? || note.important_done || last.after != Schedule::read(st, &note)? {
+        return Ok(None);
+    }
+    Ok(Some((last, note)))
+}
+
+pub(crate) fn last_move(st: &Store) -> Result<Value> {
+    Ok(match current_move(st)? {
+        Some((last, note)) => json!({"stamp":last.stamp,"id":note.id,"title":note.title,"at":last.target}),
+        None => Value::Null,
+    })
+}
+
+pub(crate) fn undo_move(st: &Store, stamp: i64) -> Result<()> {
+    let tx = st.conn.unchecked_transaction()?;
+    let (last, note) = current_move(st)?.filter(|(last, _)| last.stamp == stamp)
+        .ok_or_else(|| anyhow::anyhow!("Расписание уже изменилось"))?;
+    last.before.write(st, &note)?;
+    st.delete_setting(LAST_MOVE)?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn calendar<Tz: TimeZone>(st: &Store, from: i64, to: i64, tz: &Tz) -> Result<Vec<Value>> {
     let lead_default = default_lead(st);
     let mut out: Vec<(i64, Value)> = Vec::new();
     for n in st.calendar_notes(from, to)? {
         let lead = lead_for(n.lead, lead_default);
-        for (i, at) in occurrences(n.reminder, n.repeat, from, to, tz, 400).into_iter().enumerate() {
+        let dates = if n.repeat == 5 {
+            listed_times(st, &n)?.into_iter().filter(|t| *t >= from && *t < to).collect()
+        } else {
+            occurrences(n.reminder, n.repeat, from, to, tz, 400)
+        };
+        for (i, at) in dates.into_iter().enumerate() {
             let title = if n.title.trim().is_empty() { "Напоминание".to_string() } else { n.title.clone() };
             // Первое время серии — то, что хранится в заметке; остальные — расчётные повторения.
-            out.push((at, json!({"id": n.id, "title": title, "at": at, "repeat": n.repeat, "lead": lead, "projected": at != n.reminder && (i > 0 || n.repeat != 0)})));
+            out.push((at, json!({"id": n.id, "title": title, "at": at, "repeat": n.repeat, "lead": lead,
+                "important": n.important, "importantDone": n.important_done, "stamp": n.sync_ts,
+                "projected": at != n.reminder && (i > 0 || n.repeat != 0)})));
         }
     }
     out.sort_by_key(|(at, _)| *at);
@@ -437,12 +573,20 @@ pub fn push_outbox(app: &Arc<App>, list: Vec<Notice>) {
 /// очищается: напоминание остаётся в списке «Сработало» и в календаре.
 pub fn take_popups(app: &Arc<App>) -> Vec<Notice> {
     let list: Vec<Notice> = std::mem::take(&mut *app.notices.lock().unwrap());
-    let popups_on = app.store.lock().unwrap().setting("reminder.popup").as_deref() != Some("0");
-    if popups_on {
-        list
-    } else {
-        Vec::new()
-    }
+    let st = app.store.lock().unwrap();
+    let popups = st.setting("reminder.popup").as_deref() != Some("0");
+    let urgent = st.setting("urgent.enabled").as_deref() == Some("1");
+    let now = now_ms();
+    list.into_iter().filter(|notice| {
+        if notice.id == 0 { return true; }
+        let Some(note) = st.note(notice.id).ok().flatten() else { return false; };
+        if note.important_done || st.is_trashed(note.id).unwrap_or(true) { return false; }
+        if notice.urgent {
+            urgent && note.important && notice.reminder == note.reminder && note.reminder > now
+        } else {
+            popups && (note.repeat != 0 || notice.reminder == note.reminder)
+        }
+    }).collect()
 }
 
 pub fn local_active(app: &Arc<App>) -> Result<Vec<Value>> {
@@ -459,7 +603,7 @@ pub fn local_calendar(app: &Arc<App>, from: i64, to: i64) -> Result<Vec<Value>> 
 
 /// Проверочное уведомление из настроек.
 pub fn test_notice() -> Notice {
-    Notice { id: 0, title: "Проверочное уведомление".into(), text: "Так будут приходить напоминания.".into(), reminder: 0, snoozed: false }
+    Notice { id: 0, title: "Проверочное уведомление".into(), text: "Так будут приходить напоминания.".into(), reminder: 0, snoozed: false, urgent: false }
 }
 
 #[cfg(test)]
@@ -481,6 +625,29 @@ mod tests {
         assert_eq!(lead_for(-1, 60), 60);
         assert_eq!(lead_for(-1, 7), 0);
         assert_eq!(trigger(10_000_000, 5), 10_000_000 - 300_000);
+    }
+
+    #[test]
+    fn urgent_deadline_warns_on_wake_and_never_repeats_for_completed_task() {
+        let st = Store::open_memory().unwrap();
+        let now = at(2030, 1, 1, 9, 0);
+        let deadline = now + 60 * 60_000;
+        st.set_setting("urgent.enabled", "1").unwrap();
+        st.set_setting("urgent.lead", "15").unwrap();
+        let first = note(&st, "Индивидуальный срок", deadline, 0, -1);
+        let finished = note(&st, "Завершённая задача", deadline, 0, -1);
+        let general = note(&st, "Общий срок", deadline, 0, -1);
+        st.write_importance(first.id, Some(true), None, Some(60)).unwrap();
+        st.write_importance(finished.id, Some(true), None, Some(60)).unwrap();
+        st.write_importance(general.id, Some(true), None, None).unwrap();
+        st.set_important_done(finished.id, finished.sync_ts, true).unwrap();
+        assert!(run_due(&st, now - 60_000, &utc()).unwrap().is_empty());
+        let after_sleep = run_due(&st, now + 10 * 60_000, &utc()).unwrap();
+        assert_eq!(after_sleep.iter().map(|n| (n.id, n.urgent)).collect::<Vec<_>>(), vec![(first.id, true)]);
+        assert!(run_due(&st, now + 11 * 60_000, &utc()).unwrap().is_empty());
+        assert_eq!(run_due(&st, deadline - 15 * 60_000, &utc()).unwrap()[0].id, general.id);
+        st.set_important_done(first.id, first.sync_ts, true).unwrap();
+        assert!(run_due(&st, deadline, &utc()).unwrap().iter().all(|n| n.id == general.id && !n.urgent));
     }
 
     #[test]

@@ -26,7 +26,15 @@ record AppUpdateManifest(int versionCode, String versionName, long size, String 
   }
 
   static AppUpdateManifest parse(String tag, String data) throws JSONException {
+    return parse(new JSONObject(data), tag);
+  }
+
+  static AppUpdateManifest parseLatest(String data) throws JSONException {
     JSONObject json = new JSONObject(data);
+    return parse(json, TAG_PREFIX + json.getString("versionName"));
+  }
+
+  private static AppUpdateManifest parse(JSONObject json, String tag) throws JSONException {
     long code = positiveInteger(json, "versionCode");
     String version = json.getString("versionName");
     long size = positiveInteger(json, "size");
@@ -51,5 +59,10 @@ record AppUpdateManifest(int versionCode, String versionName, long size, String 
 
   String tag() {
     return TAG_PREFIX + versionName;
+  }
+
+  String json() throws JSONException {
+    return new JSONObject().put("packageName", "app.fastnotes").put("versionCode", versionCode)
+        .put("versionName", versionName).put("size", size).put("sha256", sha256).toString();
   }
 }

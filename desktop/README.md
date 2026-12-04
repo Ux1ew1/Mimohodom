@@ -1,6 +1,8 @@
 # Мимоходом для компьютера (Windows, macOS)
 
-Порт приложения на Tauri 2: ядро на Rust (`core`), оболочка (`src-tauri`), интерфейс на HTML/JS/CSS без сборщика (`ui`). Версия 0.10.3.6 (в `Cargo.toml` и `package.json` — `0.10.3-6`, см. `../docs/DESKTOP.md`): заметки, поиск, папки, картинки, экспорт, тёмная тема, синхронизация с телефоном по Wi-Fi, ИИ-чат через Polza.AI, фоновый помощник (названия и подсказки, напоминания из текста, стопки, автопапки, вопросы о планах) сводки видео YouTube горячие клавиши (Esc закрывает окно, поиск, заметку; список — в настройках), уведомления о напоминаниях, календарь и работа в трее. Протокол — `../docs/SYNC.md`.
+Настольный клиент на Tauri 2 с ядром Rust и интерфейсом HTML/JS/CSS. Версия 0.11.11.9 добавляет проверку и установку обновлений. Подробности и совместимость описаны в [DESKTOP.md](../docs/DESKTOP.md), протокол обмена с телефоном — в [SYNC.md](../docs/SYNC.md).
+
+[История изменений настольной версии](CHANGELOG.md)
 
 ## Структура
 
@@ -12,16 +14,26 @@
 
 ## Команды
 
-Нужны Rust (stable) и Node 20+.
+Нужны Rust (stable) и Node 20+. На macOS для универсальной сборки добавьте цели Rust командой `rustup target add aarch64-apple-darwin x86_64-apple-darwin`.
 
 ```bash
 npm ci
 npm run dev        # окно приложения с перезагрузкой
-npm run build      # установщики в target/release/bundle
+npm run build -- --bundles nsis  # Windows x64, target/release/bundle/nsis
+npm run build -- --target universal-apple-darwin  # macOS, target/universal-apple-darwin/release/bundle/dmg
 cargo test -p mimo-core
 MIMO_SCALE_N=30000 cargo test -p mimo-core --test scale -- --nocapture   # большой объём (по умолчанию 3000 заметок)
 npm run dev:web    # только интерфейс в браузере: http://127.0.0.1:5173 (данные в target/dev-data)
 ```
+
+## Выпуск обновления
+
+Клиент проверяет канал при запуске и по кнопке «Настройки → Обновления». Пользователь подтверждает установку. Tauri сверяет подпись файла и версию перед запуском установщика.
+
+1. Создайте ключ Tauri командой `npx tauri signer generate -w <путь-вне-репозитория>` из папки `desktop`. Добавьте содержимое публичного файла в переменную GitHub Actions `DESKTOP_UPDATER_PUBLIC_KEY`, закрытого файла — в секрет `TAURI_SIGNING_PRIVATE_KEY`. Для ключа с паролем добавьте секрет `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Храните резервную копию закрытого ключа для последующих выпусков.
+2. Для macOS заполните секреты сертификата и нотарификации в существующем workflow. Для Windows можно настроить Authenticode через `WINDOWS_CERTIFICATE` и `WINDOWS_CERTIFICATE_PASSWORD`. Подпись пакета обновления Tauri обязательна для обеих ОС.
+3. Увеличьте версию настольного клиента и синхронизируйте её в Cargo, конфигурации Tauri и npm. Запустите workflow **Android APK** из `main` с отметкой `publish_desktop`. Он соберёт NSIS и универсальный DMG, загрузит пакеты и обновит `latest.json` в релизе `desktop-updates`.
+4. Первую сборку с настроенным каналом установите вручную из релиза `desktop-updates`. Следующие версии устанавливаются из приложения. Локальная сборка без конфигурации канала показывает соответствующий статус в настройках.
 
 Для проверки обмена без телефона: `cargo run -p mimo-core --example headless -- <папка данных>` печатает строку сопряжения и принимает команды (`DUMP`, `ADD название|текст`, `QUIT`); с ним работает `../tests/sync-e2e.cjs`.
 

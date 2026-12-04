@@ -1,6 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
     <shortcut
+        android:shortcutId="system_assistant"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_assistant"
+        android:shortcutShortLabel="@string/shortcut_assistant"
+        android:shortcutLongLabel="@string/system_assistant_title">
+        <intent
+            android:action="app.fastnotes.action.SYSTEM_ASSISTANT"
+            android:targetPackage="app.fastnotes.separate"
+            android:targetClass="app.fastnotes.AssistantShortcutActivity" />
+    </shortcut>
+    <shortcut
         android:shortcutId="new_note"
         android:enabled="true"
         android:icon="@drawable/ic_shortcut_add"

@@ -10,6 +10,8 @@ use tauri::{AppHandle, Manager, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_notification::NotificationExt;
 
+mod updates;
+
 /// Единая команда интерфейса: вся логика — в `mimo_core::api::dispatch`.
 #[tauri::command]
 async fn rpc(app: tauri::State<'_, Arc<App>>, cmd: String, args: serde_json::Value) -> Result<serde_json::Value, String> {
@@ -97,6 +99,8 @@ fn main() {
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--background"])))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::InstallLock::default())
         .setup(|app| {
             // MIMO_DATA_DIR — отдельная папка данных для проверок, чтобы не трогать настоящую базу.
             let dir = match std::env::var_os("MIMO_DATA_DIR") {
@@ -137,7 +141,9 @@ fn main() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![rpc, autostart_get, autostart_set])
+        .invoke_handler(tauri::generate_handler![
+            rpc, autostart_get, autostart_set, updates::check_update, updates::install_update
+        ])
         .run(tauri::generate_context!())
         .expect("не удалось запустить «Мимоходом»");
 }

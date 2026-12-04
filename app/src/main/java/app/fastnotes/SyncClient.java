@@ -207,9 +207,15 @@ public final class SyncClient {
             if (!n.isEmpty() && !want.contains(n)) want.add(n);
           }
         boolean moreOut = out.more;
+        boolean sendAssistant = incoming.stream().anyMatch(r -> "assistant_decision".equals(r.kind));
+        JSONArray features = v.optJSONArray("features");
+        if (firstPage && features != null)
+          for (int i = 0; i < features.length(); i++)
+            if ("assistant_offers".equals(features.optString(i)))
+              sendAssistant |= store.enableAssistant(peer.device);
         firstPage = false;
-        if (!moreIn && !moreOut) break;
-        if (moreOut) out = store.collect(sent, peer.device, BATCH, false);
+        if (!moreIn && !moreOut && !sendAssistant) break;
+        if (moreOut || sendAssistant) out = store.collect(sent, peer.device, BATCH, false);
         else {
           out = new SyncStore.Batch();
           out.next = sent;

@@ -278,7 +278,7 @@ fn handle_sync(app: &Arc<App>, device: &str, v: &Value) -> Result<Vec<u8>> {
         want,
         name: own_name,
         device: own_device,
-        features: vec!["chats"],
+        features: vec!["chats", "assistant_offers"],
     };
     Ok(serde_json::to_vec(&resp)?)
 }

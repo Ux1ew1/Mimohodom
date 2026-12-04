@@ -157,9 +157,12 @@ pub fn merge(app: &Arc<App>, src: i64, dst: i64) -> Result<()> {
 }
 
 fn merge_work(app: &Arc<App>, src: i64, dst: i64, key: &str, model: &str) -> Result<()> {
-    let (into, from) = {
+    let (into, from, privacy) = {
         let st = app.store.lock().unwrap();
-        (st.note(dst)?, st.note(src)?)
+        if !st.ai_allowed(src)? || !st.ai_allowed(dst)? {
+            return Err(review::failure("Заметка недоступна для объединения с ИИ."));
+        }
+        (st.note(dst)?, st.note(src)?, st.privacy_revision()?)
     };
     let (Some(into), Some(from)) = (into, from) else {
         return Err(review::failure("Заметка уже удалена. Объединять нечего."));
@@ -175,10 +178,12 @@ fn merge_work(app: &Arc<App>, src: i64, dst: i64, key: &str, model: &str) -> Res
     // Своё название заметки не трогаем: заменяем его, только если оно осталось от видео.
     let ours = a.overall.is_empty() && a.sections.first().map(|s| s.title == into.title).unwrap_or(false);
     let title = if ours && !overall.title.is_empty() { overall.title.clone() } else { into.title.clone() };
-    let done = app
-        .store
-        .lock()
-        .unwrap()
+    let st = app.store.lock().unwrap();
+    st.require_privacy_revision(privacy)?;
+    if !st.ai_allowed(src)? || !st.ai_allowed(dst)? {
+        return Err(review::failure("Заметка недоступна для объединения с ИИ."));
+    }
+    let done = st
         .merge_video(src, from.updated, dst, into.updated, &title, &video::compose(&overall.text, &all))
         .map_err(|_| review::failure("Не удалось сохранить общую заметку. Заметки остались отдельными."))?;
     if !done {
@@ -198,6 +203,7 @@ fn merge_error(e: &anyhow::Error) -> String {
 /// Самая похожая заметка с видео для только что созданной сводки или `null`.
 pub fn candidate(app: &App, id: i64) -> Result<Value> {
     let st = app.store.lock().unwrap();
+    if !st.ai_allowed(id)? { return Ok(Value::Null); }
     let Some(fresh) = st.note(id)? else { return Ok(Value::Null) };
     let pool = st.video_notes()?;
     Ok(match video::best(&fresh, &pool) {

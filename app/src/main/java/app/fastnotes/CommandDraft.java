@@ -256,6 +256,9 @@ public final class CommandDraft {
         if (target != null)
           line += " в " + (target.existing() ? "существующую" : "новую")
               + " папку «" + target.name + "»";
+        if (action.important) line += " · Важно";
+        if (action.deadline > 0) line += " · Срок сдачи: "
+            + SHOWN.format(Instant.ofEpochMilli(action.deadline).atZone(zone));
         out.add(line);
       } else if (action.kind == AgentAction.Kind.REMIND) {
         if (!selected.contains(action.note)) continue;
@@ -291,10 +294,13 @@ public final class CommandDraft {
   public String futureError(long now) {
     if (actions.isEmpty()) return "В черновике нет допустимых действий";
     if (!hasSelectedChanges()) return "Нет выбранных изменений";
-    for (AgentAction action : actions)
+    for (AgentAction action : actions) {
+      if (action.kind == AgentAction.Kind.CREATE && action.deadline > 0 && action.deadline <= now)
+        return "Предложенный срок сдачи уже прошёл";
       if (action.kind == AgentAction.Kind.REMIND && selected.contains(action.note))
         for (long at : action.times)
           if (at <= now) return "Предложенное напоминание уже стало прошедшим";
+    }
     return "";
   }
 

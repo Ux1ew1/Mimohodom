@@ -88,7 +88,8 @@ public final class CommandExecutor {
       Map<String, Long> targets = new HashMap<>();
       for (AgentAction action : actions) {
         if (action.kind == AgentAction.Kind.CREATE) {
-          long id = store.save(0, action.title, action.body, 0);
+          long id = store.save(0, action.title, action.body, action.deadline,
+              ReminderPolicy.REPEAT_NONE, -1, "", action.important, null);
           Note made = store.note(id);
           if (action.metadata.length() > 0
               && !store.applyMetadataInTransaction(id, made.updated, action.metadata))
@@ -106,7 +107,8 @@ public final class CommandExecutor {
           made = store.note(id);
           out.created.add(id);
           createdNotes.put(new JSONObject().put("note", id).put("title", made.title)
-              .put("after_updated", made.updated).put("after_folder", made.folder));
+              .put("after_updated", made.updated).put("after_folder", made.folder)
+              .put("after_important", made.important).put("after_reminder", made.reminder));
         } else if (action.kind == AgentAction.Kind.FOLDER) {
           CommandDraft.FolderState expected = draft.folder(action.folder);
           if (expected == null) throw new IllegalStateException("Целевая папка не найдена в черновике");
@@ -229,7 +231,9 @@ public final class CommandExecutor {
       JSONObject row = created.getJSONObject(i);
       Note n = store.note(row.getLong("note"));
       if (n == null || n.trashed != 0 || n.updated != row.getLong("after_updated")
-          || n.folder != row.getLong("after_folder"))
+          || n.folder != row.getLong("after_folder")
+          || (row.has("after_important") && (n.important != row.optBoolean("after_important")
+              || n.importantDone || n.urgentLead != -1 || n.reminder != row.optLong("after_reminder"))))
         throw new IllegalStateException("Созданную заметку уже изменили или удалили");
     }
     for (int i = 0; moved != null && i < moved.length(); i++) {

@@ -3,8 +3,14 @@
 
 pub mod ai;
 pub mod api;
+mod backup;
+mod commands;
+mod decks;
 pub mod app;
+mod plans;
 pub mod policy;
 pub mod reminders;
+mod search;
+mod semantic;
 pub mod store;
 pub mod sync;

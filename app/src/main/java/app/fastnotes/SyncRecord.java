@@ -29,6 +29,8 @@ public final class SyncRecord {
    * записи: свой список не трогаем, пока повтор остаётся «по списку».
    */
   public String reminderTimes;
+  public Boolean important, importantDone;
+  public Integer urgentLead;
   // папка
   public String name = "", key = "";
   public boolean auto;
@@ -96,6 +98,7 @@ public final class SyncRecord {
             .put("draft", draft)
             .put("created", created);
       if (isStack()) return o.put("members", new JSONArray(members));
+      if (kind.startsWith("assistant_")) return o.put("body", body);
       return o.put("title", title)
           .put("body", body)
           .put("created", created)
@@ -110,7 +113,10 @@ public final class SyncRecord {
           .put("metadata", metadata)
           .putOpt("plan", plan)
           .putOpt("trashed", trashed)
-          .putOpt("reminderTimes", reminderTimes);
+          .putOpt("reminderTimes", reminderTimes)
+          .putOpt("important", important)
+          .putOpt("importantDone", importantDone)
+          .putOpt("urgentLead", urgentLead);
     } catch (JSONException e) {
       throw new IllegalStateException(e);
     }
@@ -142,6 +148,9 @@ public final class SyncRecord {
     r.plan = o.has("plan") ? o.optString("plan", "") : null;
     r.trashed = o.has("trashed") ? Math.max(0, o.optLong("trashed", 0)) : null;
     r.reminderTimes = o.has("reminderTimes") ? o.optString("reminderTimes", "") : null;
+    if (!o.isNull("important")) r.important = o.optBoolean("important");
+    if (!o.isNull("importantDone")) r.importantDone = o.optBoolean("importantDone");
+    if (!o.isNull("urgentLead")) r.urgentLead = o.optInt("urgentLead", -1);
     r.name = o.optString("name", "");
     r.key = o.optString("key", "");
     r.auto = o.optBoolean("auto", false);

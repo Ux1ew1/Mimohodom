@@ -26,12 +26,83 @@ final class CommandStorageTest {
       collectionAndIncognito(store);
       planFromReview(store);
       scopedPlan(store);
+      checkInReminders(store);
+      importantTaskCommand(store);
     } finally {
       context.deleteDatabase(name);
     }
     collectionDialogue(context);
     reviewQueue(context);
     return checks;
+  }
+
+  private static void importantTaskCommand(Store store) throws Exception {
+    long deadline = System.currentTimeMillis() + 86_400_000L;
+    long chat = store.newChat("Сдать заявку");
+    JSONObject proposed = new JSONObject().put("action", "create")
+        .put("title", "Сдать заявку").put("body", "Заполнить форму")
+        .put("important", true).put("deadline", deadline);
+    Polza.Answer answer = ChatRunner.agentReply(store, "test", "Создай задачу сдать заявку завтра",
+        new JSONArray(), 0, 2000, payload -> {
+          require(payload.getJSONArray("messages").getJSONObject(0).getString("content")
+              .contains("important=true"), "The active agent can propose an important task");
+          JSONObject response = new JSONObject().put("actions", new JSONArray().put(proposed));
+          JSONObject choice = new JSONObject().put("finish_reason", "stop")
+              .put("message", new JSONObject().put("content", response.toString()));
+          return new JSONObject().put("choices", new JSONArray().put(choice));
+        });
+    CommandDraft draft = CommandDraft.fromJson(answer.draft);
+    require(draft.preview().get(0).contains("Важно") && draft.preview().get(0).contains("Срок сдачи"),
+        "Preview shows both importance and deadline");
+    require(!draft.futureError(deadline).isEmpty(), "An expired deadline is rejected");
+    int count = store.totalNotes();
+    long dismissed = store.message(chat, "assistant", "Предпросмотр", new JSONArray(), answer.draft);
+    store.dismissDraft(dismissed);
+    require(store.totalNotes() == count, "Canceling a preview creates no task");
+    long confirmed = store.message(chat, "assistant", "Предпросмотр", new JSONArray(), answer.draft);
+    CommandExecutor.Outcome outcome = CommandExecutor.apply(store, confirmed);
+    Note task = store.note(outcome.created.get(0));
+    require(task.important && !task.importantDone && task.urgentLead == -1 && task.reminder == deadline,
+        "Confirming the preview creates an important task with its deadline");
+    AgentLog.undo(store, outcome.journal);
+    require(store.note(task.id).trashed > 0, "Undo moves the created task to trash");
+  }
+
+  private static void checkInReminders(Store store) throws Exception {
+    long drinks = store.save(0, "Закупки для буфета", "Купить напитки к субботе", 0);
+    long unrelated = store.save(0, "Codync", "Альтернатива Grok Bot", 0);
+    long chat = store.newAssistantChat("Буфет", "К субботе буфет. Вы уже закупили напитки?");
+    String request = "Напомни через 4 часа";
+    Polza.Answer clarification = ChatRunner.agentReply(store, "test", request, store.messages(chat),
+        0, 2000, true, payload -> { throw new AssertionError("Ambiguous requests must stay local"); });
+    require(clarification.draft == null && clarification.text.contains("О какой заметке"),
+        "A proactive chat without a note asks before suggesting a reminder");
+    store.message(chat, "user", request, new JSONArray());
+    store.message(chat, "assistant", clarification.text, new JSONArray());
+    String when = java.time.Instant.ofEpochMilli(System.currentTimeMillis() + 4 * 3_600_000L).toString();
+    JSONObject action = new JSONObject().put("action", "remind").put("note", unrelated)
+        .put("times", new JSONArray().put(when));
+    JSONObject response = new JSONObject().put("say", "Напомню про кухню")
+        .put("actions", new JSONArray().put(action));
+    ChatRunner.AgentCompletion mock = payload -> {
+      String sent = payload.toString();
+      require(sent.contains(request) && sent.contains("Закупки для буфета") && !sent.contains("Codync"),
+          "The original timing and chosen note are sent without other archive notes");
+      JSONObject choice = new JSONObject().put("finish_reason", "stop")
+          .put("message", new JSONObject().put("content", response.toString()));
+      return new JSONObject().put("choices", new JSONArray().put(choice));
+    };
+    Polza.Answer rejected = ChatRunner.agentReply(store, "test", "Закупки для буфета",
+        store.messages(chat), 0, 2000, true, mock);
+    require(rejected.draft == null && !rejected.text.contains("про кухню"),
+        "Wrong note and contradictory narrative are discarded");
+    action.put("note", drinks);
+    Polza.Answer valid = ChatRunner.agentReply(store, "test", "Закупки для буфета",
+        store.messages(chat), 0, 2000, true, mock);
+    require(valid.draft != null && valid.draft.getJSONArray("actions").getJSONObject(0).getLong("note") == drinks
+            && !valid.text.contains("про кухню") && store.note(drinks).reminder == 0,
+        "Only the specified reminder is previewed and confirmation is required");
+    require(store.note(unrelated).reminder == 0, "An unrelated note is untouched");
   }
 
   private static void reviewQueue(Context context) throws Exception {

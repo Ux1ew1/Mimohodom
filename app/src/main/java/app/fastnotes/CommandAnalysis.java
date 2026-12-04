@@ -20,7 +20,7 @@ public final class CommandAnalysis {
     boolean folder = q.contains("папк")
         && (q.contains("перенес") || q.contains("перемест") || q.contains("убери") || q.contains("собери"));
     boolean create = (q.contains("создай") || q.contains("создайте") || q.contains("сохрани"))
-        && (q.contains("замет") || q.contains("список"));
+        && (q.contains("замет") || q.contains("список") || q.contains("задач"));
     boolean checklist = (q.contains("чек-лист") || q.contains("чеклист"))
         && (q.contains("подготов") || q.contains("собери") || q.contains("создай"));
     return remind || folder || create || checklist || clearsCompleted(query);
@@ -96,7 +96,7 @@ public final class CommandAnalysis {
             + " Ничего не выполняй и не утверждай, что изменения уже сделаны: приложение покажет"
             + " предпросмотр. Отвечай только JSON без Markdown: {\"say\":\"короткое пояснение\","
             + "\"question\":\"\",\"actions\":[...]}. Разрешены только: create с title, body,"
-            + " необязательными sources, folder и metadata; remind с note, times (местные"
+            + " необязательными sources, folder, metadata, important и deadline; remind с note, times (местные"
             + " YYYY-MM-DD HH:mm или ISO со смещением), lead=-1 и repeat=0; folder с notes и folder;"
             + " clear_reminders с notes только у записей plan_completed=true. Для чек-листа используй"
             + " create и перенеси в body все нужные пункты. Для remind извлеки ВСЕ даты списка, до 40."
@@ -104,6 +104,10 @@ public final class CommandAnalysis {
             + " Используй только ID из notes."
             + " Даты должны быть в будущем от now. Создание повторяющихся серий, удаление заметок,"
             + " правка текста, планы и другие действия запрещены."
+            + " Для новой задачи с важным сроком можешь предложить important=true по смыслу команды."
+            + " Укажи deadline только для important=true, когда срок можно определить из запроса."
+            + " Формат deadline: местное YYYY-MM-DD HH:mm или ISO со смещением."
+            + " Если пользователь просит срок, но его нельзя определить, задай вопрос и не угадывай."
             + " СОЗДАНИЕ НОВОЙ ПАПКИ РАЗРЕШЕНО: у действия folder поле folder — это ИМЯ папки,"
             + " не её ID. Если просят новую или отдельную папку, верни folder с новым именем, даже"
             + " когда такой папки нет в folders: приложение само создаст её после предпросмотра."

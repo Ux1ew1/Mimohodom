@@ -72,6 +72,8 @@ public final class AgentAction {
   public String title = "", body = "", reason = "", question = "", folder = "", askKind = "";
   /** Проверенные поисковые подсказки для create; не меняют авторский текст как инструкции. */
   public JSONObject metadata = new JSONObject();
+  public boolean important;
+  public long deadline;
   public final List<String> options = new ArrayList<>();
   /** Моменты напоминания (миллисекунды), по возрастанию, без повторов. */
   public final List<Long> times = new ArrayList<>();
@@ -149,6 +151,18 @@ public final class AgentAction {
         if (a.folder.length() > MAX_FOLDER) return null;
         a.metadata = raw.optJSONObject("metadata");
         if (a.metadata == null) a.metadata = new JSONObject();
+        Object importance = raw.opt("important");
+        if (raw.has("important") && !(importance instanceof Boolean)) return null;
+        a.important = Boolean.TRUE.equals(importance);
+        if (raw.has("deadline")) {
+          if (!a.important) return null;
+          try {
+            a.deadline = moment(raw.opt("deadline"), scope.zone);
+          } catch (ArithmeticException e) {
+            return null;
+          }
+          if (a.deadline <= scope.now) return null;
+        }
         a.legacy = a.notes.isEmpty() ? "" : "task";
       }
       case GROUP -> {
@@ -293,6 +307,8 @@ public final class AgentAction {
           .put("body", body)
           .put("folder", folder)
           .put("metadata", metadata);
+      if (important) out.put("important", true);
+      if (deadline > 0) out.put("deadline", deadline);
     } else if (kind == Kind.REMIND) {
       JSONArray dates = new JSONArray();
       for (long at : times)

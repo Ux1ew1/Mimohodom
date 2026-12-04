@@ -112,7 +112,8 @@ fn agent_memory_learns_and_syncs_with_sources_and_deletions() {
     assert!(!seen.lock().unwrap()[0]["messages"][0]["content"].as_str().unwrap().contains("[[agent_memory]]"));
 
     dispatch(&a, "agent_memory_enable", json!({"on": true})).unwrap();
-    let note = dispatch(&a, "save_note", json!({"title": "Атлас", "body": project})).unwrap();
+    let folder = dispatch(&a, "create_folder", json!({"name": "Проекты"})).unwrap();
+    let note = dispatch(&a, "save_note", json!({"title": "Атлас", "body": project, "folder":folder})).unwrap();
     assert_eq!(note["id"], 1);
     let learned = ask(&a, brief);
     assert_eq!(texts(&a).len(), 2);
@@ -139,6 +140,14 @@ fn agent_memory_learns_and_syncs_with_sources_and_deletions() {
         assert!(entries.iter().any(|v| v == rule));
         assert!(entries.iter().any(|v| v == brief));
     }
+
+    dispatch(&a, "folder_incognito", json!({"id":folder,"on":true})).unwrap();
+    client::sync_peer(&b, &peer.device).unwrap();
+    assert!(!texts(&a).contains(&project.to_string()));
+    assert!(!texts(&b).contains(&project.to_string()));
+    dispatch(&a, "folder_incognito", json!({"id":folder,"on":false})).unwrap();
+    client::sync_peer(&b, &peer.device).unwrap();
+    assert!(texts(&b).contains(&project.to_string()));
 
     dispatch(&a, "save_note", json!({"id": note["id"], "title": "Атлас", "body":"Архивный проект"})).unwrap();
     client::sync_peer(&b, &peer.device).unwrap();
@@ -198,6 +207,54 @@ fn chat_answer_draft_and_retry() {
     // Без ключа отправить нельзя.
     dispatch(&app, "ai_key_set", json!({"key": ""})).unwrap();
     assert!(dispatch(&app, "chat_send", json!({"chat": chat, "text": "ещё"})).is_err());
+}
+
+#[test]
+fn selected_chat_model_and_fallback_retry_reuse_the_failed_message() {
+    let (app, seen) = setup("fallback", vec![(500, json!({})), reply("Готово")]);
+    let chat = dispatch(&app, "chat_new", json!({})).unwrap();
+    dispatch(&app, "chat_model", json!({"chat":chat,"model":"primary/selected"})).unwrap();
+    dispatch(&app, "setting_set", json!({"key":"ai.fallbackModel","value":"backup/selected"})).unwrap();
+    dispatch(&app, "setting_set", json!({"key":"ai.maxTokens","value":"0"})).unwrap();
+    dispatch(&app, "chat_send", json!({"chat":chat,"text":"Проверка"})).unwrap();
+    let failed = wait(&app)["state"]["failed_message"].clone();
+    dispatch(&app, "chat_retry", json!({"chat":chat})).unwrap();
+    assert_eq!(wait(&app)["state"]["error"], "");
+
+    let messages = dispatch(&app, "chat_messages", json!({"chat":chat})).unwrap();
+    assert_eq!(messages.as_array().unwrap().len(), 2);
+    assert_eq!(messages[0]["id"], failed);
+    assert_eq!(messages[1]["body"], "Готово");
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests[0]["model"], "primary/selected");
+    assert_eq!(requests[1]["model"], "backup/selected");
+    assert!(requests.iter().all(|request| request.get("max_tokens").is_none()));
+    assert!(dispatch(&app, "chat_retry", json!({"chat":chat})).is_err());
+}
+
+#[test]
+fn chat_search_and_assistant_reply_in_the_same_thread() {
+    let (app, _) = setup("feed", vec![reply("Хороший план")]);
+    let own = dispatch(&app, "chat_new", json!({"title":"Личный чат"})).unwrap();
+    let note = dispatch(&app, "save_note", json!({"title":"Поездка","body":"Чемодан"})).unwrap();
+    let linked = dispatch(&app, "note_chat", json!({"id":note["id"]})).unwrap();
+    let helper = app.store.lock().unwrap().new_assistant_chat("Вопрос дня", "Что в планах?", &[]).unwrap();
+    app.store.lock().unwrap().add_message(own.as_i64().unwrap(), "user", "Берём ТЕРМОС", &[], None).unwrap();
+
+    let found = dispatch(&app, "chat_search", json!({"query":"термос"})).unwrap();
+    assert_eq!(found[0]["id"], own);
+    assert_eq!(found[0]["by_note"], false);
+    let chats = dispatch(&app, "chats", json!({})).unwrap();
+    let find = |id: &Value| chats.as_array().unwrap().iter().find(|c| &c["id"] == id).unwrap();
+    assert_eq!(find(&linked)["by_note"], true);
+    assert_eq!(find(&json!(helper))["question"], "Что в планах?");
+
+    dispatch(&app, "chat_send", json!({"chat":helper,"text":"Собрать чемодан"})).unwrap();
+    assert_eq!(wait(&app)["state"]["error"], "");
+    let messages = dispatch(&app, "chat_messages", json!({"chat":helper})).unwrap();
+    assert_eq!(messages[1]["body"], "Собрать чемодан");
+    let chats = dispatch(&app, "chats", json!({})).unwrap();
+    assert!(chats.as_array().unwrap().iter().find(|c| c["id"] == helper).unwrap()["question"].is_null());
 }
 
 #[test]

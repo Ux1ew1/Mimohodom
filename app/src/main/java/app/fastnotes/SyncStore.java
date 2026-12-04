@@ -24,12 +24,14 @@ public interface SyncStore {
     public int applied, ignored, conflicts;
     /** Локальные номера заметок, удалённых по чужому надгробию (для отмены напоминаний). */
     public List<Long> removed = new ArrayList<>();
+    public List<Long> urgentCancelled = new ArrayList<>();
 
     public void add(Stats o) {
       applied += o.applied;
       ignored += o.ignored;
       conflicts += o.conflicts;
       removed.addAll(o.removed);
+      urgentCancelled.addAll(o.urgentCancelled);
     }
   }
 
@@ -54,6 +56,8 @@ public interface SyncStore {
 
   /** Принимает записи соседа. {@code sentSeq} — до какого локального seq ему уже отправлено. */
   Stats apply(String peer, long sentSeq, List<SyncRecord> records);
+
+  default boolean enableAssistant(String peer) { return false; }
 
   record MemoryBatch(JSONArray records, long next, boolean more) {}
 

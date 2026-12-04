@@ -39,7 +39,7 @@ pub fn usable(topic: &str) -> bool {
     policy::folder_valid(&name) && name.chars().count() >= 3 && name == collapsed && !TOO_GENERAL.contains(&policy::folder_key(&name).as_str())
 }
 
-fn topics(n: &Note) -> Vec<String> {
+pub(crate) fn topics(n: &Note) -> Vec<String> {
     let meta = policy::metadata_read(&n.metadata);
     let mut out = Vec::new();
     if let Some(list) = meta.pointer("/ai/topics").and_then(|t| t.as_array()) {

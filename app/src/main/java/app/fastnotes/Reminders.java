@@ -89,7 +89,7 @@ public final class Reminders {
         PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
   }
 
-  private static void arm(Context c, long at, PendingIntent pending) {
+  static void arm(Context c, long at, PendingIntent pending) {
     AlarmManager alarm = c.getSystemService(AlarmManager.class);
     try {
       if (exactAllowed(c)) alarm.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending);
@@ -100,6 +100,7 @@ public final class Reminders {
   }
 
   public static void cancel(Context c, long id) {
+    UrgentNotifications.cancel(c, id);
     c.getSystemService(AlarmManager.class).cancel(intent(c, id));
     clearSnooze(c, id);
     c.getSystemService(NotificationManager.class).cancel("note-" + id, 1);
@@ -112,6 +113,7 @@ public final class Reminders {
    * при удалении заметки и {@link #scheduleEdited} при переносе события.
    */
   public static void schedule(Context c, Note n) {
+    if (n.important) UrgentNotifications.schedule(c, n.id);
     if (n.reminder > 0 && delivered(c, n)) {
       // Предупреждение уже показано, а само событие ещё впереди: серию передвинем в его время.
       if (n.repeat != 0) advanceWhenDue(c, n);
@@ -127,6 +129,8 @@ public final class Reminders {
    */
   public static void scheduleEdited(Context c, Note before, Note after) {
     if (after == null) return;
+    if (before != null && before.important && !after.important)
+      UrgentNotifications.cancel(c, after.id);
     // Правка дальних дат списка текущее событие не трогает: отложенное оповещение остаётся.
     if (before == null || before.reminder != after.reminder || before.repeat != after.repeat)
       cancel(c, after.id);
@@ -167,6 +171,7 @@ public final class Reminders {
       if (updated == null) return;
       c.getSystemService(AlarmManager.class).cancel(intent(c, n.id));
       arm(c, updated);
+      if (updated.important) UrgentNotifications.schedule(c, updated.id);
     }
     CalendarSync.runAsync(c);
   }
