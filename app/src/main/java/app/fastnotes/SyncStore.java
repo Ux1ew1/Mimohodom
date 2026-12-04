@@ -2,6 +2,8 @@ package app.fastnotes;
 
 import java.util.ArrayList;
 import java.util.List;
+import org.json.JSONArray;
+import org.json.JSONException;
 
 /** Что клиенту обмена нужно от хранилища. На Android — SQLite, в тестах — память. */
 public interface SyncStore {
@@ -22,12 +24,14 @@ public interface SyncStore {
     public int applied, ignored, conflicts;
     /** Локальные номера заметок, удалённых по чужому надгробию (для отмены напоминаний). */
     public List<Long> removed = new ArrayList<>();
+    public List<Long> urgentCancelled = new ArrayList<>();
 
     public void add(Stats o) {
       applied += o.applied;
       ignored += o.ignored;
       conflicts += o.conflicts;
       removed.addAll(o.removed);
+      urgentCancelled.addAll(o.urgentCancelled);
     }
   }
 
@@ -52,4 +56,17 @@ public interface SyncStore {
 
   /** Принимает записи соседа. {@code sentSeq} — до какого локального seq ему уже отправлено. */
   Stats apply(String peer, long sentSeq, List<SyncRecord> records);
+
+  default boolean enableAssistant(String peer) { return false; }
+
+  record MemoryBatch(JSONArray records, long next, boolean more) {}
+
+  default long memoryGeneration() { return -1; }
+  default long[] memoryProgress(String peer) { return new long[2]; }
+  default MemoryBatch collectMemory(long since) throws JSONException {
+    return new MemoryBatch(new JSONArray(), since, false);
+  }
+  default boolean receiveMemory(String peer, long generation, long sent, long received, JSONArray records) {
+    return false;
+  }
 }

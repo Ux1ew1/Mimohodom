@@ -1,5 +1,6 @@
 package app.fastnotes;
 
+import android.animation.ValueAnimator;
 import android.Manifest;
 import android.app.*;
 import android.content.*;
@@ -17,6 +18,7 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.*;
 import androidx.core.view.OneShotPreDrawListener;
+import java.io.File;
 import java.time.ZoneId;
 import java.util.*;
 import java.util.concurrent.*;
@@ -25,9 +27,20 @@ import org.json.*;
 
 public final class MainActivity extends Activity
     implements ChatRunner.Listener, ImageRunner.Listener, VideoRunner.Listener, DayDigestRunner.Listener {
+  // Accessed on the main thread. Imports can outlive the Activity that started them.
+  private static final Set<Long> chatImageImports = new HashSet<>();
+  private static final String CHAT_MOTION = "chatMotion";
+  private ChatRunner.Delivery chatDelivery;
+  private long deliveryChat;
+  private long revealStartedAt;
+  private boolean showChatStages;
+  private boolean chatForeground;
+  private ValueAnimator chatMotion;
+
   /** Белый для текста и значков на цветной заливке: одинаковый в обеих темах. */
   private static final int WHITE = 0xFFFFFFFF;
   private static final int NOTE_BODY_LIMIT = 100000;
+  static final int CHAT_INPUT_LIMIT = 2000;
   /**
    * Палитра текущей темы. Задаётся {@link #applyPalette} до построения экрана; GREEN — цвет
    * текста и значков акцента, FILL — заливка главных кнопок (на ней лежит белый), SURFACE —
@@ -131,8 +144,15 @@ public final class MainActivity extends Activity
     }
   }
   private final ExecutorService io = Executors.newSingleThreadExecutor();
+  private final ExecutorService noteSearchWorker = Executors.newSingleThreadExecutor();
   /** Долгое копирование GGUF идёт отдельно, чтобы не задерживать «Поделиться», картинки и экспорт. */
   private final ExecutorService heavy = Executors.newSingleThreadExecutor();
+  private static final int UPDATE_INSTALL_PERMISSION = 92;
+  private final AppUpdateFlow updates = AppUpdateFlow.INSTANCE;
+  private final Runnable updateObserver = this::refreshAppUpdate;
+  private String pendingUpdateApk = "";
+  private TextView updateStatus, updateDetail, updateCheck, updateAction;
+  private ProgressBar updateProgress;
   private Store store;
   private SharedPreferences prefs;
   private LinearLayout root, content;
@@ -146,13 +166,19 @@ public final class MainActivity extends Activity
   private Runnable closeSearch;
   private PopupWindow suggestionsPopup;
   private EditText titleField, bodyField, chatInput;
-  // Вкладки слева направо: 0 «Заметки», 1 «Записать», 2 «ИИ-чат». 3 — настройки вне нижней панели.
+  // Вкладки слева направо: 0 «Заметки», 1 «Записать», 2 «ИИ-чат». 3 — экран настроек.
   private int tab = 1;
   private String page = "home";
   private int todayOrigin;
   private Note scheduleBefore, scheduleAfter;
   private long movedTo;
   private final Handler dayClock = new Handler(Looper.getMainLooper());
+  private final Runnable syncWhileOpen = new Runnable() {
+    @Override public void run() {
+      PeerSync.runAsync(MainActivity.this, false);
+      dayClock.postDelayed(this, PeerSync.AUTO_INTERVAL_MS);
+    }
+  };
   private final Runnable refreshDay = () -> {
     if ("today".equals(page) && !isFinishing() && !isDestroyed()) render();
   };
@@ -200,6 +226,9 @@ public final class MainActivity extends Activity
   private String helperReply = "";
   /** Открытая папка в списке заметок (0 — «Все заметки») и папка заметки в редакторе. */
   private long folder = 0, editFolder = 0;
+  private boolean editImportant;
+  private View importantTaskOptions;
+  private int editUrgentLead = -1;
   private int folderScrollX;
   private final List<Note> visibleNotes = new ArrayList<>();
   private float swipeX, swipeY;
@@ -300,6 +329,7 @@ public final class MainActivity extends Activity
 
   @Override
   public void onCreate(Bundle state) {
+    if (state != null) pendingUpdateApk = state.getString("pendingUpdateApk", "");
     // Тема и палитра выбираются до построения экрана; при смене системной темы активность
     // пересоздаётся и попадает сюда снова.
     dark = wantsDark();
@@ -403,6 +433,12 @@ public final class MainActivity extends Activity
         editing = 0;
         focusEditor = true;
       }
+      case TodayWidget.ACTION_TODAY -> {
+        todayOrigin = 0;
+        editing = 0;
+        tab = 0;
+        page = "today";
+      }
       case "app.fastnotes.action.NEW_CHAT" -> {
         tab = 2;
         page = "chat";
@@ -438,6 +474,7 @@ public final class MainActivity extends Activity
   @Override
   protected void onResume() {
     super.onResume();
+    chatForeground = true;
     ChatRunner.listen(this);
     ImageRunner.listen(this);
     VideoRunner.listen(this);
@@ -464,24 +501,31 @@ public final class MainActivity extends Activity
                   }
                   if (rendering) return;
                   if ("settings.sync".equals(page)
-                      || (PeerSync.changedLastRun() && ("notes".equals(page) || "today".equals(page)))) {
+                      || (PeerSync.changedLastRun()
+                          && ("notes".equals(page) || "today".equals(page) || "manager".equals(page)))) {
                     stash();
                     render();
                   }
                 }));
+    PeerSync.configureBackground(this, false);
     PeerSync.runAsync(this, false);
+    dayClock.postDelayed(syncWhileOpen, PeerSync.AUTO_INTERVAL_MS);
   }
 
   @Override
   protected void onPause() {
+    chatForeground = false;
+    clearChatMotion();
     dayClock.removeCallbacks(refreshDay);
+    dayClock.removeCallbacks(syncWhileOpen);
     flushCredentials();
     stash();
     persistEditedNote();
     // Ловит всё, что изменилось не через редактор: чат, помощник, удаление.
     CalendarSync.runAsync(this);
+    TodayWidget.refresh(this);
     PeerSync.listen(null);
-    PeerSync.runAsync(this, false);
+    PeerSync.configureBackground(this, true);
     super.onPause();
   }
 
@@ -503,9 +547,22 @@ public final class MainActivity extends Activity
   }
 
   @Override
+  protected void onStart() {
+    super.onStart();
+    updates.observe(updateObserver);
+  }
+
+  @Override
+  protected void onStop() {
+    updates.removeObserver(updateObserver);
+    super.onStop();
+  }
+
+  @Override
   protected void onDestroy() {
     if (prefs != null) prefs.unregisterOnSharedPreferenceChangeListener(analysisListener);
     io.shutdown();
+    noteSearchWorker.shutdownNow();
     heavy.shutdown();
     store.close();
     super.onDestroy();
@@ -515,6 +572,7 @@ public final class MainActivity extends Activity
   protected void onSaveInstanceState(Bundle out) {
     stash();
     out.putString("pickerPage", pickerPage);
+    out.putString("pendingUpdateApk", pendingUpdateApk);
     out.putLong("pickerTarget", pickerTarget);
     out.putInt("tab", tab);
     out.putString("page", page);
@@ -914,14 +972,19 @@ public final class MainActivity extends Activity
   }
 
   private void render() {
+    stopChatMotion();
+    if (!"chat".equals(page) || deliveryChat != chat) chatDelivery = null;
     dayClock.removeCallbacks(refreshDay);
     flushCredentials();
     rendering = true;
     analysisStatusView = null;
     editorActive = false;
+    importantTaskOptions = null;
     titleField = null;
     bodyField = null;
     chatInput = null;
+    updateStatus = updateDetail = updateCheck = updateAction = null;
+    updateProgress = null;
     if (suggestionsPopup != null) suggestionsPopup.dismiss();
     dockSpace = null;
     if (!"notes".equals(page)) notesSearchOpen = false;
@@ -1044,8 +1107,9 @@ public final class MainActivity extends Activity
             .setTitle("Проверить заметки через Polza.AI?")
             .setMessage(
                 "Один платный запрос проверит автоматические названия, даты для напоминаний и"
-                    + " возможность объединения записей. До 8 заметок и 12 000 символов; включает"
-                    + " записи после прежних ошибок. Дневной лимит можно изменить на экране"
+                    + " возможность объединения записей. До 8 заметок и 12 000 символов. В проверку"
+                    + " попадают новые правки, ответы и ближайшие сроки. Подходящие записи после"
+                    + " ошибки можно повторить вручную. Дневной лимит можно изменить на экране"
                     + " помощника. Авторские названия сохраняются. Напоминания и объединения —"
                     + " после подтверждения. Фоновая работа от этого не включается.")
             .setNegativeButton("Отмена", null)
@@ -1073,7 +1137,7 @@ public final class MainActivity extends Activity
     }
   }
 
-  /** Плавающая панель: три значка без подписей, по центру внизу поверх страницы. */
+  /** Плавающая панель с тремя вкладками и меню «Ещё». */
   private void bottomNav() {
     dock = null;
     dockFade = null;
@@ -1112,8 +1176,8 @@ public final class MainActivity extends Activity
     marker.setAlpha(startAlpha);
     String[] labels = {"Заметки", "Записать", "ИИ-чат"};
     String[] icons = {"notes", "add", "chat"};
-    ImageView[] views = new ImageView[3];
-    for (int i = 0; i < 3; i++) {
+    ImageView[] views = new ImageView[labels.length];
+    for (int i = 0; i < labels.length; i++) {
       final int target = i;
       boolean add = i == 1;
       ImageView item = new ImageView(this);
@@ -1135,6 +1199,19 @@ public final class MainActivity extends Activity
       items.addView(item, lp);
       views[i] = item;
     }
+    ImageView more = new ImageView(this);
+    more.setScaleType(ImageView.ScaleType.CENTER);
+    more.setImageDrawable(new Glyph("more", MUTED, 24));
+    more.setBackground(ripple(android.graphics.Color.TRANSPARENT, 14));
+    more.setContentDescription("Ещё");
+    more.setFocusable(true);
+    more.setOnClickListener(v -> {
+      buzz(0);
+      showDockMenu(v);
+    });
+    LinearLayout.LayoutParams moreParams = new LinearLayout.LayoutParams(dp(46), dp(46));
+    moreParams.leftMargin = dp(14);
+    items.addView(more, moreParams);
     if (animate) {
       android.animation.ArgbEvaluator argb = new android.animation.ArgbEvaluator();
       android.animation.ValueAnimator slide = android.animation.ValueAnimator.ofFloat(0, 1);
@@ -1156,6 +1233,29 @@ public final class MainActivity extends Activity
     frame.addView(
         dock, new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
     placeDock();
+  }
+
+  private void showDockMenu(View anchor) {
+    Pop menu = new Pop(anchor);
+    menu.getMenu().add("Настройки").setOnMenuItemClickListener(item -> {
+      if (!"settings".equals(page)) animateNavigate(3);
+      return true;
+    });
+    menu.getMenu().add("Сегодня").setOnMenuItemClickListener(item -> {
+      openToday();
+      return true;
+    });
+    menu.showAbove();
+  }
+
+  private void openToday() {
+    if ("today".equals(page)) return;
+    stash();
+    hideKeyboard();
+    todayOrigin = tab;
+    editing = 0;
+    page = "today";
+    render();
   }
 
   private void placeDock() {
@@ -1205,6 +1305,10 @@ public final class MainActivity extends Activity
    * Верхняя строка: назад слева, колокольчик и настройки справа.
    */
   private View topBar(boolean back, boolean actions) {
+    return topBar(back, actions, false);
+  }
+
+  private View topBar(boolean back, boolean actions, boolean newNoteMenu) {
     searchOpen = false;
     closeSearch = null;
     FrameLayout bar = new FrameLayout(this);
@@ -1215,9 +1319,24 @@ public final class MainActivity extends Activity
           button, new FrameLayout.LayoutParams(size, size, Gravity.START | Gravity.CENTER_VERTICAL));
     }
     if (actions) {
-      View settingsButton = barIcon("settings", "Настройки", () -> animateNavigate(3));
+      View action;
+      if (newNoteMenu) {
+        action = barIcon("more", "Меню заметки", () -> {});
+        action.setOnClickListener(v -> {
+          buzz(0);
+          Pop popup = new Pop(v);
+          addImportantMenuItem(popup);
+          popup.getMenu().add("Настройки").setOnMenuItemClickListener(item -> {
+            animateNavigate(3);
+            return true;
+          });
+          popup.show();
+        });
+      } else {
+        action = barIcon("settings", "Настройки", () -> animateNavigate(3));
+      }
       bar.addView(
-          settingsButton,
+          action,
           new FrameLayout.LayoutParams(size, size, Gravity.END | Gravity.CENTER_VERTICAL));
       int pending = new ManagerStore(store).pending().size();
       FrameLayout bell = new FrameLayout(this);
@@ -1225,14 +1344,7 @@ public final class MainActivity extends Activity
           barIcon(
               "bell",
               pending > 0 ? "Сегодня. Предложений помощника: " + pending : "Сегодня",
-              () -> {
-                stash();
-                hideKeyboard();
-                todayOrigin = tab;
-                editing = 0;
-                page = "today";
-                render();
-              }),
+              this::openToday),
           new FrameLayout.LayoutParams(size, size));
       if (pending > 0) {
         TextView badge = text(pending > 9 ? "9+" : String.valueOf(pending), 10, WHITE);
@@ -1260,7 +1372,7 @@ public final class MainActivity extends Activity
   private EditText notesSearchOverlay(TextView count) {
     FrameLayout bar = new FrameLayout(this);
     View folders = folderChips();
-    FrameLayout.LayoutParams folderParams = new FrameLayout.LayoutParams(-1, -2);
+    FrameLayout.LayoutParams folderParams = new FrameLayout.LayoutParams(-1, dp(36));
     folderParams.topMargin = dp(54);
     bar.addView(folders, folderParams);
     // Папки задают постоянную высоту строки. Поверх неё растёт только панель поиска.
@@ -1303,11 +1415,12 @@ public final class MainActivity extends Activity
     panel.addView(box, new LinearLayout.LayoutParams(-1, dp(46)));
     count.setGravity(Gravity.CENTER_VERTICAL);
     count.setPadding(dp(16), 0, dp(12), 0);
-    panel.addView(count, new LinearLayout.LayoutParams(-1, -1));
+    panel.addView(count, new LinearLayout.LayoutParams(-1, 0, 1));
     FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-1, dp(46), Gravity.TOP);
     bar.addView(panel, params);
     content.addView(bar);
-    SearchMotion motion = new SearchMotion(params, panel, clear, folders, count);
+    SearchMotion motion = new SearchMotion(
+        params, panel, clear, folders, count, folderParams.topMargin + folderParams.height);
     closeSearch =
         () -> {
           field.setText("");
@@ -1344,6 +1457,7 @@ public final class MainActivity extends Activity
   private final class SearchMotion {
     final FrameLayout.LayoutParams params;
     final View box, clear, folders, count;
+    final int expandedHeight;
     android.animation.ValueAnimator running;
     float fraction;
 
@@ -1351,21 +1465,19 @@ public final class MainActivity extends Activity
         FrameLayout.LayoutParams params,
         View box,
         View clear,
-        View folders, View count) {
+        View folders, View count, int expandedHeight) {
       this.params = params;
       this.box = box;
       this.clear = clear;
       this.folders = folders;
       this.count = count;
-      folders.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
-        if (b - t != ob - ot && fraction != 0) apply(fraction);
-      });
+      this.expandedHeight = expandedHeight;
     }
 
     void apply(float f) {
       fraction = f;
       params.leftMargin = params.rightMargin = Math.round(dp(8) * (1 - f));
-      params.height = dp(46) + Math.round((dp(8) + folders.getHeight()) * f);
+      params.height = dp(46) + Math.round((expandedHeight - dp(46)) * f);
       box.setLayoutParams(params);
       box.setElevation(dp(2) * f);
       clear.setAlpha(f);
@@ -1428,7 +1540,12 @@ public final class MainActivity extends Activity
     long end = day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli();
     dayClock.postDelayed(refreshDay, Math.max(1, end - System.currentTimeMillis()));
     LinearLayout bar = row();
-    String source = todayOrigin == 1 ? "Записать" : todayOrigin == 2 ? "Чаты" : "Заметки";
+    String source = switch (todayOrigin) {
+      case 1 -> "Записать";
+      case 2 -> "Чаты";
+      case 3 -> "Настройки";
+      default -> "Заметки";
+    };
     bar.addView(iconButton(source, "back", this::goBack));
     bar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
     bar.addView(quietAction("Предложения ИИ", () -> showSuggestions(bar)));
@@ -1761,7 +1878,7 @@ public final class MainActivity extends Activity
       top.addView(mark, new LinearLayout.LayoutParams(dp(36), dp(36)));
       LinearLayout words = column();
       words.setPadding(dp(12), 0, 0, 0);
-      TextView name = text(proposalLabel(type), 14, INK);
+      TextView name = text(proposalLabel(p), 14, INK);
       name.setTypeface(null, Typeface.BOLD);
       words.addView(name);
       TextView reason = text(proposalReason(p), 12, MUTED);
@@ -1934,6 +2051,8 @@ public final class MainActivity extends Activity
           .putInt(p + "repeat", repeatMode)
           .putString(p + "times", reminderTimes)
           .putInt(p + "lead", leadChoice)
+          .putBoolean(p + "important", editImportant)
+          .putInt(p + "urgentLead", editUrgentLead)
           .putString(p + "image", noteImage)
           .apply();
     }
@@ -1952,6 +2071,8 @@ public final class MainActivity extends Activity
         .remove(p + "repeat")
         .remove(p + "times")
         .remove(p + "lead")
+        .remove(p + "important")
+        .remove(p + "urgentLead")
         .remove(p + "image")
         .apply();
   }
@@ -2006,6 +2127,7 @@ public final class MainActivity extends Activity
             popup.getMenu().add(0, 1, 0, "Редактировать название");
             popup.getMenu().add(0, 2, 0, "Переместить в папку");
             if (!noteImage.isEmpty()) popup.getMenu().add(0, 4, 0, "Действия с фотографией");
+            addImportantMenuItem(popup);
             popup.getMenu().add(0, 3, 0, "Удалить заметку");
             popup.setOnMenuItemClickListener(
                 item -> {
@@ -2026,7 +2148,7 @@ public final class MainActivity extends Activity
       toolbar.requestFocus();
     } else {
       // Новая заметка — лист на весь экран: сверху только сегодняшняя дата и значки.
-      FrameLayout bar = (FrameLayout) topBar(false, true);
+      FrameLayout bar = (FrameLayout) topBar(false, true, true);
       String today =
           new java.text.SimpleDateFormat("EEEE, d MMMM", new Locale("ru")).format(new Date());
       if (!today.isEmpty()) today = Character.toUpperCase(today.charAt(0)) + today.substring(1);
@@ -2042,6 +2164,8 @@ public final class MainActivity extends Activity
     }
     boolean newNote = id == 0;
     String p = draftPrefix();
+    editImportant = prefs.getBoolean(p + "important", note != null && note.important);
+    editUrgentLead = prefs.getInt(p + "urgentLead", note == null ? -1 : note.urgentLead);
     noteImage = prefs.getString(p + "image", note == null ? "" : note.image);
     if (selectedImageFor != id) {
       selectedImage = 0;
@@ -2074,6 +2198,7 @@ public final class MainActivity extends Activity
       chipScroll.addView(meta);
       sheet.addView(chipScroll);
     }
+    sheet.addView(importantTaskEditor(note));
     bodyField = configureInput(new NoteBodyEditText(this, GREEN), "Что хочется запомнить?", true);
     bodyField.setBackground(null);
     bodyField.setPadding(0, dp(newNote ? 4 : 12), 0, dp(12));
@@ -2638,6 +2763,48 @@ public final class MainActivity extends Activity
     }
   }
 
+  private void addImportantMenuItem(Pop popup) {
+    popup.getMenu().add(editImportant ? "Снять отметку «Важно»" : "Отметить как важную")
+        .setOnMenuItemClickListener(item -> {
+          editImportant = !editImportant;
+          importantTaskOptions.setVisibility(editImportant ? View.VISIBLE : View.GONE);
+          refreshReminder();
+          stash();
+          return true;
+        });
+  }
+
+  private View importantTaskEditor(Note note) {
+    LinearLayout editor = column();
+    if (note != null) {
+      editor.addView(quietAction(note.importantDone ? "Вернуть в работу" : "Выполнено",
+          () -> toggleImportantDone(note)), new LinearLayout.LayoutParams(-2, -2));
+    }
+
+    TextView lead = choiceRow("Тревожное уведомление", UrgentNotifications.labels(true),
+        editUrgentLead == -1 ? 0 : 1 + UrgentNotifications.index(editUrgentLead), index -> {
+          editUrgentLead = index == 0 ? -1 : UrgentNotifications.minutes(index - 1);
+          stash();
+        });
+    LinearLayout.LayoutParams leadParams = new LinearLayout.LayoutParams(-1, -2);
+    leadParams.topMargin = dp(note == null ? 0 : 6);
+    editor.addView(lead, leadParams);
+    importantTaskOptions = editor;
+    editor.setVisibility(editImportant ? View.VISIBLE : View.GONE);
+    return editor;
+  }
+
+  private void toggleImportantDone(Note note) {
+    if (!persistEditedNote()) return;
+    if (!store.setImportantDone(note.id, !note.importantDone)) {
+      toast("Не удалось изменить статус задачи");
+      return;
+    }
+    UrgentNotifications.schedule(getApplicationContext(), note.id);
+    hideKeyboard();
+    render();
+  }
+
   private boolean persistEditedNote() {
     if (!editorActive || editing == 0 || titleField == null || bodyField == null) return true;
     String title = titleField.getText().toString().trim(),
@@ -2665,6 +2832,10 @@ public final class MainActivity extends Activity
                   && timesNow.equals(timesFor(old)));
       boolean imageEdited = !noteImage.equals(base.image) && !noteImage.equals(old.image);
       boolean folderEdited = editFolder != base.folder && editFolder != old.folder;
+      Boolean importantChange =
+          editImportant != base.important && editImportant != old.important ? editImportant : null;
+      Integer urgentLeadChange =
+          editUrgentLead != base.urgentLead && editUrgentLead != old.urgentLead ? editUrgentLead : null;
       if (folderEdited) new FolderStore(store).move(editing, editFolder);
       if (titleEdited || bodyEdited || reminderEdited || imageEdited) {
         store.save(
@@ -2674,7 +2845,9 @@ public final class MainActivity extends Activity
             reminderEdited ? reminder : old.reminder,
             reminderEdited ? repeatMode : old.repeat,
             reminderEdited ? leadChoice : old.lead,
-            reminderEdited ? timesNow : old.reminderTimes);
+            reminderEdited ? timesNow : old.reminderTimes,
+            importantChange,
+            urgentLeadChange);
         // Баллы внимания: правка заметки — интерес (+1, не чаще раза в 20 часов).
         if (titleEdited || bodyEdited) store.attentionAdjust(editing, 1);
         if (imageEdited) {
@@ -2683,6 +2856,9 @@ public final class MainActivity extends Activity
         }
         Reminders.scheduleEdited(this, old, store.note(editing));
         BackgroundAnalysis.enqueue(this);
+      } else if (importantChange != null || urgentLeadChange != null) {
+        store.saveImportance(editing, importantChange, urgentLeadChange);
+        UrgentNotifications.schedule(getApplicationContext(), editing);
       }
       clearDraft(editing);
       // Редактор может остаться открытым (сворачивание приложения): дальше сравниваем с тем, что
@@ -2693,6 +2869,8 @@ public final class MainActivity extends Activity
       shown.reminderTimes = timesNow;
       shown.image = noteImage;
       shown.folder = editFolder;
+      shown.important = editImportant;
+      shown.urgentLead = editUrgentLead;
       editorBase = shown;
       return true;
     } catch (Exception e) {
@@ -2834,13 +3012,15 @@ public final class MainActivity extends Activity
   private void refreshReminder() {
     if (reminderButton == null) return;
     String label = reminderLabel();
-    if ("edit".equals(page)) reminderButton.setVisibility(label.isEmpty() ? View.GONE : View.VISIBLE);
+    if ("edit".equals(page))
+      reminderButton.setVisibility(label.isEmpty() && !editImportant ? View.GONE : View.VISIBLE);
+    if (editImportant && label.isEmpty()) label = "Срок сдачи";
     reminderButton.setText(label);
     reminderButton.setCompoundDrawablePadding(label.isEmpty() ? 0 : dp(6));
     reminderButton.setContentDescription(
-        label.isEmpty()
-            ? "Добавить напоминание"
-            : "Напоминание: "
+        reminder == 0
+            ? (editImportant ? "Добавить срок сдачи" : "Добавить напоминание")
+            : (editImportant ? "Срок сдачи: " : "Напоминание: ")
                 + date(reminder)
                 + (repeatMode == ReminderPolicy.REPEAT_LIST
                     ? ". Всего " + ReminderPolicy.dateCount(editorTimes().length)
@@ -2924,7 +3104,7 @@ public final class MainActivity extends Activity
       actions.add(this::remindersFromText);
     }
     new Ask(this)
-        .setTitle("Напоминание")
+        .setTitle(editImportant ? "Срок сдачи" : "Напоминание")
         .setItems(labels.toArray(new String[0]), (d, w) -> actions.get(w).run())
         .show();
   }
@@ -3012,6 +3192,8 @@ public final class MainActivity extends Activity
     long now = System.currentTimeMillis();
     whenPicker(
         reminder > now ? reminder : now + 3600000,
+        18,
+        editImportant ? "Когда сдавать" : "Когда напомнить",
         at -> {
           picked.accept(at);
           if (Build.VERSION.SDK_INT >= 33
@@ -3036,6 +3218,7 @@ public final class MainActivity extends Activity
     // В новую заметку вставили только ссылки на видео: предложим сводку вместо заметки-ссылки.
     if (offerVideo
         && editing == 0
+        && !editImportant
         && noteImage.isEmpty()
         && title.trim().isEmpty()
         && !LocalLlm.enabled(this)
@@ -3059,7 +3242,8 @@ public final class MainActivity extends Activity
     }
     try {
       long id =
-          store.save(editing, title, body, reminder, repeatMode, leadChoice, timesFor(repeatMode));
+          store.save(editing, title, body, reminder, repeatMode, leadChoice, timesFor(repeatMode),
+              editImportant, editUrgentLead);
       Note placed = store.note(id);
       if (placed != null && placed.folder != editFolder) new FolderStore(store).move(id, editFolder);
       store.image(id, noteImage);
@@ -3107,18 +3291,63 @@ public final class MainActivity extends Activity
     render();
   }
 
-  /**
-   * Страница «Заметки» (0.10.24, вариант А с холста): заголовок, поиск строкой под ним, ряд
-   * папок и «кладка» — два столбца карточек, высота каждой по её содержимому.
-   */
+  private enum NotesOrder {
+    UPDATED("Недавно изменённые", n -> n.updated, false),
+    NEWEST("По созданию: сначала новые", n -> n.created, false),
+    OLDEST("По созданию: сначала старые", n -> n.created, true);
+
+    final String label;
+    final Comparator<Note> comparator;
+
+    NotesOrder(String label, java.util.function.ToLongFunction<Note> date, boolean oldestFirst) {
+      this.label = label;
+      Comparator<Note> ascending = Comparator.comparingLong(date).thenComparingLong(n -> n.id);
+      comparator = oldestFirst ? ascending : ascending.reversed();
+    }
+  }
+
+  private void pickNotesOrder(NotesOrder current) {
+    NotesOrder[] choices = NotesOrder.values();
+    String[] labels = new String[choices.length];
+    for (int i = 0; i < choices.length; i++) labels[i] = choices[i].label;
+    new Ask(this)
+        .setTitle("Сортировка заметок")
+        .setSingleChoiceItems(labels, current.ordinal(), (dialog, index) -> {
+          dialog.dismiss();
+          if (choices[index] == current) return;
+          prefs.edit().putString("notesOrder", choices[index].name()).apply();
+          notesAnchor = 0;
+          hideKeyboard();
+          render();
+        })
+        .show();
+  }
+
   private void notes() {
     boolean grid = prefs.getBoolean("grid", true);
+    NotesOrder order = switch (prefs.getString("notesOrder", "")) {
+      case "NEWEST" -> NotesOrder.NEWEST;
+      case "OLDEST" -> NotesOrder.OLDEST;
+      default -> NotesOrder.UPDATED;
+    };
     FrameLayout bar = (FrameLayout) topBar(false, true);
     TextView heading = text("Заметки", 30, INK);
     heading.setTypeface(Typeface.create("serif", Typeface.NORMAL));
+    heading.setMaxLines(1);
+    heading.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    heading.setAutoSizeTextTypeUniformWithConfiguration(
+        20, 30, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
     if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
+    FrameLayout.LayoutParams headingParams =
+        new FrameLayout.LayoutParams(-1, -2, Gravity.START | Gravity.CENTER_VERTICAL);
+    headingParams.setMarginEnd(dp(188));
+    bar.addView(heading, headingParams);
+    FrameLayout.LayoutParams sortParams =
+        new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.END | Gravity.CENTER_VERTICAL);
+    sortParams.setMarginEnd(dp(144));
     bar.addView(
-        heading, new FrameLayout.LayoutParams(-2, -2, Gravity.START | Gravity.CENTER_VERTICAL));
+        barIcon("sort", "Сортировка заметок. " + order.label, () -> pickNotesOrder(order)),
+        sortParams);
     View layout =
         barIcon(
             grid ? "list" : "grid",
@@ -3141,8 +3370,15 @@ public final class MainActivity extends Activity
     listing.setPadding(0, 0, 0, dp(100));
     ScrollView viewport = scroll(listing);
     content.addView(pullToSync(viewport), new LinearLayout.LayoutParams(-1, 0, 1));
+    final Future<?>[] relatedTask = {null};
+    final int[] searchGeneration = {0};
+    Context app = getApplicationContext();
     Runnable refresh =
         () -> {
+          String query = search;
+          long searchFolder = folder;
+          int generation = ++searchGeneration[0];
+          boolean searching = !query.trim().isEmpty();
           listing.removeAllViews();
           ManagerStore manager = new ManagerStore(store);
           // Стопки читаем один раз на обновление, а не по запросу на каждую заметку и карточку.
@@ -3152,41 +3388,34 @@ public final class MainActivity extends Activity
           deckViews.clear();
           planCache = store.planBadges();
           questionCache = manager.questionNotes();
-          notesHighlight = SearchQuery.highlight(search);
-          List<Note> found = search.trim().isEmpty() ? store.notes() : store.searchNotes(search, folder);
+          notesHighlight = SearchQuery.highlight(query);
+          List<Note> found = searching ? store.searchNotes(query, searchFolder) : store.notes();
           visibleNotes.clear();
           for (Note n : found) {
             if (folder != FolderPolicy.ALL && n.folder != folder) continue;
             long top = tops.getOrDefault(n.id, 0L);
-            if (!search.trim().isEmpty() || top == 0 || top == n.id) visibleNotes.add(n);
+            if (searching || top == 0 || top == n.id) visibleNotes.add(n);
           }
+          visibleNotes.sort(order.comparator);
           count.setText(getString(R.string.notes_count, visibleNotes.size()));
           listing.setContentDescription(count.getText());
-          if (visibleNotes.isEmpty()) {
+          if (visibleNotes.isEmpty() && !searching) {
             listing.addView(
                 text(
-                    !search.isEmpty()
-                        ? "Ничего не найдено."
-                        : folder == FolderPolicy.ALL
-                            ? "Пока здесь чистый лист."
-                            : "В этой папке пока пусто.",
+                    folder == FolderPolicy.ALL ? "Пока здесь чистый лист." : "В этой папке пока пусто.",
                     17,
                     MUTED));
-            if (!search.trim().isEmpty() && folder != FolderPolicy.ALL)
-              listing.addView(button("Искать во всех папках", false, () -> {
-                folder = FolderPolicy.ALL;
-                render();
-              }));
           }
           int columns = grid ? (getResources().getConfiguration().screenWidthDp >= 600 ? 3 : 2) : 1;
-          // Кладка: карточки идут в столбцы, каждая — в тот, где сейчас меньше «высоты» (оценка
-          // по содержимому, без замеров). Раскрытая колода прерывает кладку своим блоком.
+          // При сортировке по созданию ряды сохраняют хронологию слева направо.
+          boolean chronologicalGrid = grid && order != NotesOrder.UPDATED;
           LinearLayout[] cols = null;
           float[] filled = new float[columns];
+          int nextColumn = 0;
           for (Note n : visibleNotes) {
             List<Long> members = groups.getOrDefault(n.id, Collections.emptyList());
             boolean expanded =
-                !members.isEmpty() && manager.expanded(n.id) && search.trim().isEmpty();
+                !members.isEmpty() && manager.expanded(n.id) && !searching;
             if (expanded) {
               cols = null;
               LinearLayout group = column();
@@ -3215,38 +3444,93 @@ public final class MainActivity extends Activity
               }
               gap(listing, 6);
             } else {
-              if (cols == null) {
+              if (cols == null || nextColumn == columns) {
                 cols = masonryRow(listing, columns);
                 Arrays.fill(filled, 0);
+                nextColumn = 0;
               }
-              placeCard(cols, filled, groupedCard(n, grid), cardWeight(n) + (members.isEmpty() ? 0 : 0.6f));
+              View card = groupedCard(n, grid);
+              if (chronologicalGrid) addNoteCard(cols[nextColumn++], card);
+              else placeCard(cols, filled, card, cardWeight(n) + (members.isEmpty() ? 0 : 0.6f));
             }
           }
           membersCache = null;
           planCache = null;
           questionCache = null;
+          if (!searching || restoreNotesAnchor(listing, viewport)) {
+            notesAnchor = 0;
+          }
+          if (!searching) return;
+          Set<Long> exactIds = new HashSet<>();
+          for (Note note : found) exactIds.add(note.id);
+          relatedTask[0] = noteSearchWorker.submit(() -> {
+            List<Note> related = new ArrayList<>();
+            try (Store background = new Store(app)) {
+              for (Note note : background.relatedNotes(query, searchFolder)) {
+                if (!exactIds.contains(note.id)) related.add(note);
+                if (related.size() == 12) break;
+              }
+            } catch (RuntimeException e) {
+              android.util.Log.w("NotesSearch", "Local semantic search failed", e);
+            }
+            if (Thread.currentThread().isInterrupted()) return;
+            runOnUiThread(() -> {
+              if (!listing.isAttachedToWindow() || generation != searchGeneration[0])
+                return;
+              if (!related.isEmpty()) {
+                TextView headingRelated = text("Похожие по смыслу", 16, MUTED);
+                if (Build.VERSION.SDK_INT >= 28) headingRelated.setAccessibilityHeading(true);
+                listing.addView(headingRelated);
+                gap(listing, 8);
+                LinearLayout[] relatedColumns = masonryRow(listing, columns);
+                float[] heights = new float[columns];
+                for (Note note : related)
+                  placeCard(relatedColumns, heights, noteCard(note, grid, false), cardWeight(note));
+              } else if (exactIds.isEmpty()) {
+                listing.addView(text("Ничего не найдено.", 17, MUTED));
+              }
+              if (exactIds.isEmpty() && searchFolder != FolderPolicy.ALL)
+                listing.addView(button("Искать во всех папках", false, () -> {
+                  folder = FolderPolicy.ALL;
+                  render();
+                }));
+              count.setText(getString(R.string.notes_count, exactIds.size() + related.size()));
+              listing.setContentDescription(count.getText());
+              restoreNotesAnchor(listing, viewport);
+              notesAnchor = 0;
+            });
+          });
         };
     refresh.run();
-    if (notesAnchor != 0) {
-      View anchor = listing.findViewWithTag(notesAnchor);
-      int offset = notesAnchorOffset;
-      notesAnchor = 0;
-      if (anchor != null) viewport.post(() -> {
-        if (!anchor.isAttachedToWindow()) return;
-        Rect bounds = new Rect();
-        viewport.offsetDescendantRectToMyCoords(anchor, bounds);
-        viewport.scrollTo(0, bounds.top - offset);
-      });
-    }
     watch(field, () -> {
+      notesAnchor = 0;
       search = field.getText().toString();
+      searchGeneration[0]++;
+      if (relatedTask[0] != null) relatedTask[0].cancel(true);
       field.removeCallbacks(refresh);
       field.postDelayed(refresh, SEARCH_DELAY_MS);
     });
     field.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
       public void onViewAttachedToWindow(View v) {}
-      public void onViewDetachedFromWindow(View v) { field.removeCallbacks(refresh); }
+      public void onViewDetachedFromWindow(View v) {
+        field.removeCallbacks(refresh);
+        if (relatedTask[0] != null) relatedTask[0].cancel(true);
+      }
     });
+  }
+
+  private boolean restoreNotesAnchor(LinearLayout listing, ScrollView viewport) {
+    if (notesAnchor == 0) return false;
+    View anchor = listing.findViewWithTag(notesAnchor);
+    if (anchor == null) return false;
+    int offset = notesAnchorOffset;
+    viewport.post(() -> {
+      if (!anchor.isAttachedToWindow()) return;
+      Rect bounds = new Rect();
+      viewport.offsetDescendantRectToMyCoords(anchor, bounds);
+      viewport.scrollTo(0, bounds.top - offset);
+    });
+    return true;
   }
 
   /** Ряд столбцов кладки: {@code columns} вертикальных столбцов с зазором 10 dp. */
@@ -3269,10 +3553,14 @@ public final class MainActivity extends Activity
   private void placeCard(LinearLayout[] cols, float[] filled, View card, float weight) {
     int target = 0;
     for (int i = 1; i < cols.length; i++) if (filled[i] < filled[target] - 0.01f) target = i;
+    addNoteCard(cols[target], card);
+    filled[target] += weight;
+  }
+
+  private void addNoteCard(LinearLayout column, View card) {
     LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
     p.bottomMargin = dp(10);
-    cols[target].addView(card, p);
-    filled[target] += weight;
+    column.addView(card, p);
   }
 
   /** Примерная высота карточки в строках: заголовок, текст, фото, метки. */
@@ -4261,9 +4549,10 @@ public final class MainActivity extends Activity
   private void planOfferActions(
       LinearLayout parent, JSONObject p, ManagerStore manager, Runnable after) {
     long noteId = ManagerStore.firstSource(p);
+    boolean checklist = "checklist".equals(p.optString("planMode"));
     parent.addView(
         button(
-            "Разобрать",
+            checklist ? "Собрать чек-лист" : "Разобрать",
             true,
             () -> {
               if (ChatRunner.running != 0) {
@@ -4272,7 +4561,7 @@ public final class MainActivity extends Activity
               }
               manager.state(p.optLong("id"), "accepted");
               if (suggestionsPopup != null) suggestionsPopup.dismiss();
-              openPlanChat(noteId, true);
+              openPlanChat(noteId, checklist ? PlanChat.CHECKLIST : PlanChat.START);
             }));
     gap(parent, 6);
     parent.addView(
@@ -4428,13 +4717,14 @@ public final class MainActivity extends Activity
     return TopicSelection.deck(type) || type.equals("extend");
   }
 
-  private String proposalLabel(String type) {
-    return switch (type) {
+  private String proposalLabel(JSONObject proposal) {
+    return switch (proposal.optString("type")) {
       case "group", "merge", "link" -> "Собрать в колоду";
       case "extend" -> "Добавить в колоду";
       case "task" -> "Идея для дела";
       case "clarify" -> "Вопрос помощника";
-      case "plan" -> "Разобрать план";
+      case "plan" -> "checklist".equals(proposal.optString("planMode"))
+          ? "Собрать чек-лист" : "Разобрать план";
       default -> "Стоит уточнить";
     };
   }
@@ -4549,7 +4839,7 @@ public final class MainActivity extends Activity
       pad(card, 16);
       card.setBackground(shape(SURFACE, 12));
       String type = p.optString("type");
-      TextView label = text(proposalLabel(type), 18, INK);
+      TextView label = text(proposalLabel(p), 18, INK);
       label.setTypeface(null, Typeface.BOLD);
       card.addView(label);
       gap(card, 6);
@@ -5461,6 +5751,7 @@ public final class MainActivity extends Activity
                     .setPositiveButton(
                         "Удалить",
                         (d, w) -> {
+                          if (!chatImagesReady(id)) return;
                           Set<String> chatPictures = new HashSet<>();
                           for (String body : chatBodies(id))
                             chatPictures.addAll(ChatImages.split(body).images);
@@ -5510,6 +5801,7 @@ public final class MainActivity extends Activity
     }
     content.addView(actions);
     long planNote = chat > 0 ? store.chatNote(chat) : 0;
+    boolean planning = chat > 0 && ChatOrigin.PLAN.equals(store.chatOrigin(chat));
     if (!LocalLlm.enabled(this)) {
       String model = ChatModels.active(prefs, chat);
       content.addView(compactButton(model.isEmpty() ? "Выбрать модель" : model,
@@ -5535,6 +5827,16 @@ public final class MainActivity extends Activity
     LinearLayout messages = column();
     ScrollView scroller = scroll(messages);
     content.addView(scroller, new LinearLayout.LayoutParams(-1, 0, 1));
+    ChatRunner.Delivery delivery = chatDelivery;
+    long revealReply = 0;
+    if (delivery != null && !ValueAnimator.areAnimatorsEnabled()) {
+      chatDelivery = null;
+      delivery = null;
+    }
+    if (delivery != null && delivery.finished && ChatRunner.running != chat) {
+      revealReply = delivery.replyId;
+      if (revealReply == 0) chatDelivery = null;
+    }
     JSONArray history = chat == 0 ? new JSONArray() : store.messages(chat);
     if (history.length() == 0 && planOf != null) {
       gap(messages, 12);
@@ -5546,10 +5848,7 @@ public final class MainActivity extends Activity
           compactButton(
               "Разобрать план",
               true,
-              () -> {
-                chatInput.setText(PlanChat.START);
-                send();
-              }));
+              () -> openPlanChat(planNote, true)));
     } else if (history.length() == 0) {
       gap(messages, 12);
       TextView title = text("Память, с которой\nможно поговорить.", 20, INK);
@@ -5600,12 +5899,19 @@ public final class MainActivity extends Activity
         String said = asked == null ? part.text : asked.text;
         String shown = part.recap ? said.replaceFirst("^Итог\\.?\\s*", "") : said;
         // Ответы помощника выводим с разметкой, свои сообщения — как есть.
-        body.setText(
+        CharSequence styled =
             user
                 ? linkedAnswer(shown, m.getJSONArray("sources"))
-                : styledAnswer(shown, m.getJSONArray("sources")));
-        body.setMovementMethod(LinkMovementMethod.getInstance());
-        View.OnClickListener menu = v -> messageMenu(shown, user, pictures.images);
+                : styledAnswer(shown, m.getJSONArray("sources"));
+        boolean reveal = revealReply > 0 && revealReply == m.getLong("id") && styled.length() > 0;
+        if (!reveal) {
+          body.setText(styled);
+          body.setMovementMethod(LinkMovementMethod.getInstance());
+        }
+        View.OnClickListener menu = v -> {
+          if (reveal && chatMotion != null) chatMotion.end();
+          else messageMenu(shown, user, pictures.images);
+        };
         boolean[] linkTouch = {false};
         body.setOnTouchListener((view, event) -> {
           if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
@@ -5624,22 +5930,23 @@ public final class MainActivity extends Activity
           if (!shown.isEmpty()) gap(bubble, 4);
         }
         if (!shown.isEmpty() || pictures.images.isEmpty()) bubble.addView(body);
+        LinearLayout details = reveal ? column() : bubble;
         if (!part.facts.isEmpty()) {
           // То, что помощник запомнил из этого сообщения, — серым.
-          gap(bubble, 4);
+          gap(details, 4);
           for (String fact : part.facts) {
             TextView memory = text("✓ Запомнил: " + fact, 12, MUTED);
             memory.setLineSpacing(dp(1), 1);
-            bubble.addView(memory);
+            details.addView(memory);
           }
         }
         if (asked != null
             && !asked.options.isEmpty()
             && i == history.length() - 1
             && ChatRunner.running == 0) {
-          gap(bubble, 6);
+          gap(details, 6);
           for (String option : asked.options) {
-            bubble.addView(
+            details.addView(
                 compactButton(
                     option,
                     false,
@@ -5647,38 +5954,38 @@ public final class MainActivity extends Activity
                       chatInput.setText(option);
                       send();
                     }));
-            gap(bubble, 4);
+            gap(details, 4);
           }
         }
         String draftJson = m.optString("draft", "");
         if (!user && !draftJson.isEmpty() && !store.ownsDraft(new JSONObject(draftJson))) {
-          chatNote(bubble, "Черновик доступен на исходном устройстве.");
+          chatNote(details, "Черновик доступен на исходном устройстве.");
         } else if (!user && !draftJson.isEmpty()
             && CollectionDraft.KIND.equals(new JSONObject(draftJson).optString("kind"))) {
-          collectionDraftView(bubble, m.getLong("id"), new JSONObject(draftJson));
+          collectionDraftView(details, m.getLong("id"), new JSONObject(draftJson));
         } else if (!user && !draftJson.isEmpty() && CommandDraft.isDraft(new JSONObject(draftJson))) {
-          commandDraftView(bubble, m.getLong("id"), new JSONObject(draftJson));
+          commandDraftView(details, m.getLong("id"), new JSONObject(draftJson));
         } else if (!user
             && !draftJson.isEmpty()
             && (new JSONObject(draftJson).has("plan") || new JSONObject(draftJson).has("edit"))) {
-          noteDraftView(bubble, m.getLong("id"), new JSONObject(draftJson));
+          noteDraftView(details, m.getLong("id"), new JSONObject(draftJson));
         } else if (!user && !draftJson.isEmpty() && new JSONObject(draftJson).has("kind")
             && new JSONObject(draftJson).optString("kind").startsWith("progress")) {
           // «Как продвигается?»: варианты — кнопками выше, карточки «В корзину» и «Перенести».
-          progressDraftView(bubble, m.getLong("id"), new JSONObject(draftJson));
+          progressDraftView(details, m.getLong("id"), new JSONObject(draftJson));
         } else if (!user && !draftJson.isEmpty() && ReminderBatch.isBatch(new JSONObject(draftJson))) {
-          reminderBatchView(bubble, m.getLong("id"), new JSONObject(draftJson));
+          reminderBatchView(details, m.getLong("id"), new JSONObject(draftJson));
         } else if (!user && !draftJson.isEmpty()) {
           JSONObject draft = new JSONObject(draftJson);
           long message = m.getLong("id");
-          gap(bubble, 6);
-          chatNote(bubble, "Можно сохранить в заметку");
+          gap(details, 6);
+          chatNote(details, "Можно сохранить в заметку");
           TextView draftTitle = text(draft.getString("title"), 13, GREEN);
           draftTitle.setTypeface(null, Typeface.BOLD);
-          bubble.addView(draftTitle);
-          TextView excerpt = chatNote(bubble, Retrieval.excerpt(draft.getString("body"), "", 200));
+          details.addView(draftTitle);
+          TextView excerpt = chatNote(details, Retrieval.excerpt(draft.getString("body"), "", 200));
           excerpt.setPadding(0, dp(2), 0, 0);
-          gap(bubble, 6);
+          gap(details, 6);
           LinearLayout draftActions = row();
           draftActions.addView(
               compactButton("Проверить и сохранить", false, () -> reviewChatDraft(message, draft)),
@@ -5695,11 +6002,11 @@ public final class MainActivity extends Activity
                     render();
                   }),
               new LinearLayout.LayoutParams(0, -2, 1));
-          bubble.addView(draftActions);
+          details.addView(draftActions);
         }
         JSONArray sources = m.getJSONArray("sources");
         if (sources.length() > 0) {
-          gap(bubble, 6);
+          gap(details, 6);
           for (int j = 0; j < sources.length(); j++) {
             JSONObject s = sources.getJSONObject(j);
             if (s.optBoolean("contextOnly")) continue;
@@ -5724,23 +6031,33 @@ public final class MainActivity extends Activity
             source.setOnClickListener(v -> openNote(id));
             LinearLayout.LayoutParams sourceParams = new LinearLayout.LayoutParams(-1, -2);
             sourceParams.topMargin = dp(3);
-            bubble.addView(source, sourceParams);
+            details.addView(source, sourceParams);
           }
+        }
+        if (reveal) {
+          View stages = showChatStages ? chatStages(messages, null) : null;
+          bubble.addView(details);
+          revealChatReply(scroller, messages, body, styled, details, stages);
         }
         messages.addView(bubble);
         gap(messages, 5);
       } catch (JSONException ignored) {
       }
     if (ChatRunner.running == chat && chat != 0) {
-      LinearLayout waiting = row();
-      ProgressBar progress = new ProgressBar(this);
-      waiting.addView(progress, new LinearLayout.LayoutParams(dp(18), dp(18)));
-      String stage = LocalLlm.stage();
-      TextView waitingText = chatNote(waiting, stage.isEmpty() ? "Подготавливаю ответ…" : stage);
-      waitingText.setPadding(dp(8), 0, 0, 0);
-      messages.addView(waiting);
+      if (chatDelivery != null && showChatStages) chatStages(messages, chatDelivery);
+      else {
+        LinearLayout waiting = row();
+        ProgressBar progress = new ProgressBar(this);
+        waiting.addView(progress, new LinearLayout.LayoutParams(dp(18), dp(18)));
+        String stage = LocalLlm.stage();
+        TextView waitingText = chatNote(waiting, stage.isEmpty() ? "Подготавливаю ответ…" : stage);
+        waitingText.setPadding(dp(8), 0, 0, 0);
+        messages.addView(waiting);
+      }
       gap(messages, 6);
     }
+    JSONObject lastMessage = history.optJSONObject(history.length() - 1);
+    boolean unansweredAssistantRequest = SystemAssistantRequest.isRequest(lastMessage);
     if (ChatRunner.errorChat == chat && !ChatRunner.error.isEmpty()) {
       TextView error = text(ChatRunner.error, 12, RED);
       messages.addView(error);
@@ -5753,8 +6070,12 @@ public final class MainActivity extends Activity
                 "Повторить запрос",
                 false,
                 () -> {
-                  chatInput.setText(ChatMemo.split(ChatImages.split(last).text).text);
-                  send();
+                  if (unansweredAssistantRequest) {
+                    sendAssistantRequest(lastMessage);
+                  } else {
+                    chatInput.setText(ChatMemo.split(ChatImages.split(last).text).text);
+                    send();
+                  }
                 }));
         gap(messages, 5);
         String reserve = prefs.getString("reserveModel", "");
@@ -5762,12 +6083,20 @@ public final class MainActivity extends Activity
             && !reserve.equals(ChatModels.active(prefs, chat))) {
           messages.addView(compactButton("Повторить на резервной", false, () -> {
             ChatModels.select(prefs, "chatModel." + chat, reserve);
-            chatInput.setText(ChatImages.split(last).text);
-            send();
+            if (unansweredAssistantRequest) {
+              sendAssistantRequest(lastMessage);
+            } else {
+              chatInput.setText(ChatImages.split(last).text);
+              send();
+            }
           }));
           gap(messages, 5);
         }
       }
+    } else if (unansweredAssistantRequest && ChatRunner.running != chat) {
+      messages.addView(compactButton("Отправить сохранённый запрос", false,
+          () -> sendAssistantRequest(lastMessage)));
+      gap(messages, 5);
     }
     if (ChatRunner.usageChat == chat && !ChatRunner.usage.isEmpty() && history.length() > 0) {
       chatNote(messages, ChatRunner.usage);
@@ -5780,7 +6109,9 @@ public final class MainActivity extends Activity
             ? (LocalLlm.aicore(this)
                 ? "Локально · Gemini Nano (Google AICore) отвечает на телефоне"
                 : "Локально · GGUF отвечает на телефоне")
-            : "ИИ получает выбранные фрагменты через Polza.AI. Поиск может найти не всё.");
+            : planning
+                ? "Polza.AI получает выбранную заметку и переписку по её плану."
+                : "ИИ получает выбранные фрагменты через Polza.AI. Поиск может найти не всё.");
     gap(content, 4);
     List<String> attachedList = ImageList.parse(prefs.getString("chatImage." + chat, ""));
     List<String> historyBodies = new ArrayList<>();
@@ -5809,12 +6140,12 @@ public final class MainActivity extends Activity
     }
     gap(content, 4);
     // Одна строка ввода: изображение, поле и отправка.
-    chatInput = input("Сообщение или просьба создать заметку…", true);
+    chatInput = input(planning ? "Сообщение по плану…" : "Сообщение или просьба создать заметку…", true);
     chatInput.setTextSize(15);
     chatInput.setPadding(dp(12), dp(9), dp(12), dp(9));
     chatInput.setMinLines(1);
     chatInput.setMaxLines(4);
-    chatInput.setFilters(new InputFilter[] {new InputFilter.LengthFilter(2000)});
+    chatInput.setFilters(new InputFilter[] {new InputFilter.LengthFilter(CHAT_INPUT_LIMIT)});
     chatInput.setText(prefs.getString("chatDraft." + chat, ""));
     LinearLayout composer = row();
     composer.setGravity(Gravity.BOTTOM);
@@ -5829,7 +6160,7 @@ public final class MainActivity extends Activity
           buzz(0);
           pickImage(true);
         });
-    composer.addView(attach, new LinearLayout.LayoutParams(dp(40), dp(40)));
+    if (!planning) composer.addView(attach, new LinearLayout.LayoutParams(dp(40), dp(40)));
     LinearLayout.LayoutParams inputParams = new LinearLayout.LayoutParams(0, -2, 1);
     inputParams.leftMargin = dp(6);
     inputParams.rightMargin = dp(6);
@@ -5862,6 +6193,143 @@ public final class MainActivity extends Activity
     }
     watch(chatInput, this::stash);
     scroller.post(() -> scroller.fullScroll(View.FOCUS_DOWN));
+  }
+
+  private void stopChatMotion() {
+    if (chatMotion == null) return;
+    chatMotion.removeAllListeners();
+    chatMotion.cancel();
+    chatMotion = null;
+  }
+
+  private void clearChatMotion() {
+    stopChatMotion();
+    chatDelivery = null;
+  }
+
+  private View chatStages(LinearLayout messages, ChatRunner.Delivery delivery) {
+    boolean received = delivery == null;
+    String[] titles = {"Отправка", "Обработка", received ? "Ответ получен" : "Получение ответа"};
+    LinearLayout labels = column();
+    labels.setPadding(dp(31), dp(5), dp(12), dp(5));
+    TextView[] steps = new TextView[titles.length];
+    for (int i = 0; i < titles.length; i++) {
+      TextView step = text(titles[i], 12, received && i == 2 ? GREEN : MUTED);
+      step.setMinHeight(dp(24));
+      step.setGravity(Gravity.CENTER_VERTICAL);
+      labels.addView(step);
+      steps[i] = step;
+    }
+    String localStage = LocalLlm.stage();
+    if (!received && !localStage.isEmpty()) chatNote(labels, localStage);
+    class StagePanel extends FrameLayout {
+      final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+      int active = received ? 2 : 0;
+      float pulse = 1;
+      float connector = received ? 1 : 0;
+
+      StagePanel() {
+        super(MainActivity.this);
+        setWillNotDraw(false);
+        setBackground(shape(SURFACE, 10));
+        addView(labels, new FrameLayout.LayoutParams(-1, -2));
+      }
+
+      @Override
+      protected void onDraw(Canvas canvas) {
+        float x = dp(15);
+        for (int i = 0; i < steps.length; i++) {
+          float y = steps[i].getTop() + steps[i].getHeight() / 2f;
+          if (i + 1 < steps.length) {
+            float next = steps[i + 1].getTop() + steps[i + 1].getHeight() / 2f;
+            paint.setColor(LINE);
+            canvas.drawRect(x - dp(1), y, x + dp(1), next, paint);
+            if (i < active) {
+              paint.setColor(GREEN);
+              canvas.drawRect(x - dp(1), y, x + dp(1), y + (next - y) * connector, paint);
+            }
+          }
+          paint.setColor(SURFACE);
+          canvas.drawCircle(x, y, dp(6), paint);
+          paint.setColor(i <= active ? GREEN : LINE);
+          if (!received && i == active) paint.setAlpha((int) (140 + 115 * pulse));
+          canvas.drawCircle(x, y, dp(i == active ? 4 : 3), paint);
+        }
+      }
+    }
+    StagePanel panel = new StagePanel();
+    LinearLayout.LayoutParams margins = new LinearLayout.LayoutParams(-1, -2);
+    margins.bottomMargin = dp(5);
+    messages.addView(panel, margins);
+    if (!received) {
+      steps[0].setTextColor(GREEN);
+      ValueAnimator pulse = ValueAnimator.ofFloat(.15f, 1);
+      pulse.setDuration(680);
+      pulse.setRepeatMode(ValueAnimator.REVERSE);
+      pulse.setRepeatCount(ValueAnimator.INFINITE);
+      pulse.addUpdateListener(animation -> {
+        long elapsed = SystemClock.uptimeMillis() - delivery.startedAt;
+        int active = delivery.processing && elapsed >= 260 ? 1 : 0;
+        if (active != panel.active) {
+          steps[panel.active].setTextColor(MUTED);
+          panel.active = active;
+          steps[active].setTextColor(GREEN);
+        }
+        panel.connector = Math.min(1f, Math.max(0, elapsed - 260) / 180f);
+        panel.pulse = (float) animation.getAnimatedValue();
+        panel.invalidate();
+      });
+      chatMotion = pulse;
+      pulse.start();
+    }
+    return panel;
+  }
+
+  private void revealChatReply(ScrollView scroller, LinearLayout messages, TextView body,
+      CharSequence styled, View details, View stages) {
+    details.setVisibility(View.GONE);
+    android.icu.text.BreakIterator breaks = android.icu.text.BreakIterator.getCharacterInstance();
+    breaks.setText(styled.toString());
+    long now = SystemClock.uptimeMillis();
+    if (revealStartedAt == 0) revealStartedAt = now;
+    int duration = Math.max(320, Math.min(2200, styled.length() * 12));
+    int frames = Math.max(1, duration / 34);
+    ValueAnimator typing = ValueAnimator.ofInt(0, frames);
+    typing.setDuration(duration);
+    typing.setInterpolator(new android.view.animation.LinearInterpolator());
+    typing.addUpdateListener(animation -> {
+      int frame = (int) animation.getAnimatedValue();
+      int target = Math.max(1, (int) ((long) styled.length() * frame / frames));
+      int end = target == styled.length() ? target : breaks.following(target - 1);
+      if (body.length() == end) return;
+      followChatReply(scroller, messages);
+      body.setText(styled.subSequence(0, end));
+    });
+    typing.addListener(new android.animation.AnimatorListenerAdapter() {
+      @Override
+      public void onAnimationEnd(android.animation.Animator animation) {
+        followChatReply(scroller, messages);
+        body.setText(styled);
+        body.setMovementMethod(LinkMovementMethod.getInstance());
+        details.setVisibility(View.VISIBLE);
+        if (stages != null) stages.setVisibility(View.GONE);
+        chatMotion = null;
+        chatDelivery = null;
+      }
+    });
+    chatMotion = typing;
+    typing.start();
+    typing.setCurrentPlayTime(Math.min(duration, now - revealStartedAt));
+  }
+
+  private void followChatReply(ScrollView scroller, LinearLayout messages) {
+    int bottom = messages.getHeight() - scroller.getHeight();
+    int current = scroller.getScrollY();
+    if (bottom - current > dp(24) || !scroller.isAttachedToWindow()) return;
+    OneShotPreDrawListener.add(scroller, () -> {
+      if (scroller.getScrollY() == current)
+        scroller.scrollTo(0, Math.max(0, messages.getHeight() - scroller.getHeight()));
+    });
   }
 
   /**
@@ -6109,6 +6577,10 @@ public final class MainActivity extends Activity
         // Системные будильники и календарь меняются только после успешного commit.
         for (CommandExecutor.Change change : outcome.reminders)
           Reminders.scheduleEdited(getApplicationContext(), change.before, change.after);
+        for (long id : outcome.created) {
+          Note created = store.note(id);
+          if (created != null && created.reminder > 0) Reminders.schedule(this, created);
+        }
         CalendarSync.runAsync(getApplicationContext());
         stash();
         render();
@@ -6527,6 +6999,10 @@ public final class MainActivity extends Activity
 
   /** Открывает чат по заметке и при запуске из предложения сразу просит разобрать план. */
   private void openPlanChat(long noteId, boolean startPlan) {
+    openPlanChat(noteId, startPlan ? PlanChat.START : "");
+  }
+
+  private void openPlanChat(long noteId, String request) {
     stash();
     if ("edit".equals(page) && !persistEditedNote()) return;
     Note n = store.note(noteId);
@@ -6535,16 +7011,19 @@ public final class MainActivity extends Activity
       toast("Заметка исключена из сценариев ИИ");
       return;
     }
-    long id = store.noteChat(noteId);
-    boolean fresh = id == 0;
-    if (fresh) id = store.newNoteChat(noteId, "План: " + n.title);
+    long id = store.noteChat(noteId, true);
+    if (id == 0 && request.isEmpty()) id = store.noteChat(noteId, false);
+    if (id == 0)
+      id = !request.isEmpty()
+          ? store.newChat("План: " + n.title, ChatOrigin.PLAN, noteId)
+          : store.newNoteChat(noteId, "План: " + n.title);
     hideKeyboard();
     chat = id;
     page = "chat";
     tab = 2;
     render();
-    if (startPlan && chatInput != null && ChatRunner.running == 0) {
-      chatInput.setText(PlanChat.START);
+    if (!request.isEmpty() && chatInput != null && ChatRunner.running == 0) {
+      chatInput.setText(request);
       send();
     }
   }
@@ -6831,6 +7310,11 @@ public final class MainActivity extends Activity
         if (clipboard != null)
           clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Сообщение", message));
       } else {
+        if (!chatImagesReady(chat)) return;
+        if (ChatRunner.running != 0 && ChatRunner.running == chat) {
+          toast("Дождитесь завершения ответа");
+          return;
+        }
         prefs.edit().putString("chatImage." + chat, ImageList.join(images)).apply();
         chatInput.setText(message);
         stash();
@@ -6872,15 +7356,35 @@ public final class MainActivity extends Activity
   }
 
   private void send() {
-    String query = chatInput.getText().toString().trim();
-    String image = prefs.getString("chatImage." + chat, "");
-    if (ChatRunner.running != 0 || (query.isEmpty() && image.isEmpty())) return;
+    send(null);
+  }
+
+  private void sendAssistantRequest(JSONObject request) {
+    ChatImages.Split saved = ChatImages.split(request.optString("content"));
+    if (SystemAssistantRequest.hasScreenshot(request) && saved.images.isEmpty()) {
+      toast("Снимок этого экрана доступен на устройстве, где он был сделан");
+      return;
+    }
+    send(saved);
+  }
+
+  private void send(ChatImages.Split saved) {
+    if (!chatImagesReady(chat)) return;
+    String query = saved == null ? chatInput.getText().toString().trim() : saved.text;
+    boolean planning = chat > 0 && ChatOrigin.PLAN.equals(store.chatOrigin(chat));
+    String image = saved != null ? ImageList.join(saved.images)
+        : planning ? "" : prefs.getString("chatImage." + chat, "");
+    if (ChatRunner.running != 0) {
+      if (saved != null) toast("Запрос сохранён. Дождитесь завершения текущего ответа.");
+      return;
+    }
+    if (query.isEmpty() && image.isEmpty()) return;
     long linked = chat == 0 ? 0 : store.chatNote(chat);
     if (linked > 0 && !store.aiAllowed(linked)) {
       toast("Заметка исключена из сценариев ИИ");
       return;
     }
-    if (image.isEmpty() && answerProgress(query)) return;
+    if (saved == null && image.isEmpty() && answerProgress(query)) return;
     if (query.isEmpty()) query = ChatRunner.NOTE_QUERY;
     boolean local = LocalLlm.enabled(this);
     if (local && !image.isEmpty()) {
@@ -6905,18 +7409,26 @@ public final class MainActivity extends Activity
       new Ask(this)
           .setTitle("Подключите Polza.AI")
           .setMessage(
-              "Укажите свой API-ключ и выберите модель в настройках или включите локальную модель"
-                  + " Gemini Nano (Google AICore) без ключа.")
+              saved != null && !image.isEmpty()
+                  ? "Укажите API-ключ и выберите модель в настройках, чтобы отправить сохранённый снимок."
+                  : "Укажите свой API-ключ и выберите модель в настройках или включите локальную модель"
+                      + " Gemini Nano (Google AICore) без ключа.")
           .setNegativeButton("Позже", null)
           .setPositiveButton("Настройки", (d, w) -> navigate(3))
           .show();
       return;
     }
-    if (!local && !prefs.getBoolean("consent", false)) {
+    if (!local && !prefs.getBoolean("consent", false)
+        && !(planning && prefs.getBoolean("planConsent", false))) {
+      String consentKey = planning ? "planConsent" : "consent";
+      long consentChat = chat;
       new Ask(this)
           .setTitle("Отправить заметки в Polza.AI?")
           .setMessage(
-              "Ваш вопрос, последние сообщения чата и до 24 найденных фрагментов заметок будут"
+              planning
+                  ? "Ваш вопрос, выбранная заметка, её план и переписка по нему будут отправлены"
+                      + " в Polza.AI и выбранной модели. Запросы оплачиваются с вашего баланса Polza.AI."
+                  : "Ваш вопрос, последние сообщения чата и до 24 найденных фрагментов заметок будут"
                   + " отправлены в Polza.AI и выбранной модели. Запросы оплачиваются с вашего"
                   + " баланса Polza.AI. Картинки, которые вы присылаете в чат, тоже уходят"
                   + " модели и остаются в чате: ИИ видит последние из них при каждом ответе.")
@@ -6924,14 +7436,15 @@ public final class MainActivity extends Activity
           .setPositiveButton(
               "Подключить",
               (d, w) -> {
-                prefs.edit().putBoolean("consent", true).apply();
-                send();
+                prefs.edit().putBoolean(consentKey, true).apply();
+                if (saved == null || ("chat".equals(page) && chat == consentChat)) send(saved);
               })
           .show();
       return;
     }
     List<String> videoLinks = YoutubeLink.all(query);
     if (!local
+        && saved == null
         && !sendPlain
         && image.isEmpty()
         && !videoLinks.isEmpty()
@@ -6958,6 +7471,7 @@ public final class MainActivity extends Activity
       return;
     }
     sendPlain = false;
+    boolean staged = chat == 0 || planning || !image.isEmpty();
     if (chat == 0) {
       chat = store.newChat(Note.autoTitle("", query));
       if (prefs.contains("chatModel.0")) {
@@ -6968,10 +7482,14 @@ public final class MainActivity extends Activity
         prefs.edit().putString("chatImage." + chat, image).remove("chatImage.0").apply();
       prefs.edit().remove("chatDraft.0").apply();
     }
-    chatInput.setText("");
-    prefs.edit().remove("chatDraft." + chat).apply();
+    if (saved == null) {
+      chatInput.setText("");
+      prefs.edit().remove("chatDraft." + chat).apply();
+    } else {
+      stash();
+    }
     hideKeyboard();
-    ChatRunner.send(
+    ChatRunner.Delivery delivery = ChatRunner.send(
         this,
         chat,
         key,
@@ -6980,6 +7498,14 @@ public final class MainActivity extends Activity
         ManagerAnalysis.answerTokens(prefs.getInt("maxTokens", 0)),
         image,
         imageModel());
+    if (chatForeground && prefs.getBoolean(CHAT_MOTION, false) && ValueAnimator.areAnimatorsEnabled()
+        && !getSystemService(android.view.accessibility.AccessibilityManager.class)
+            .isTouchExplorationEnabled()) {
+      chatDelivery = delivery;
+      deliveryChat = chat;
+      showChatStages = staged;
+      revealStartedAt = 0;
+    }
     render();
   }
 
@@ -7093,6 +7619,7 @@ public final class MainActivity extends Activity
   }
 
   private void removeChatImage(String name, long chatId) {
+    if (!chatImagesReady(chatId)) return;
     if (ChatRunner.running != 0 && ChatRunner.running == chatId) {
       toast("Дождитесь завершения ответа");
       return;
@@ -7108,6 +7635,7 @@ public final class MainActivity extends Activity
   }
 
   private void editChatImage(String name, long chatId) {
+    if (!chatImagesReady(chatId)) return;
     if (ChatRunner.running != 0) {
       toast("Дождитесь завершения ответа");
       return;
@@ -7345,6 +7873,7 @@ public final class MainActivity extends Activity
   }
 
   private void pickImage(boolean forChat) {
+    if (forChat && !chatImagesReady(chat)) return;
     if ((forChat && ChatRunner.running != 0) || ImageRunner.running) {
       toast("Дождитесь завершения анализа");
       return;
@@ -8376,6 +8905,8 @@ public final class MainActivity extends Activity
     settingsRow("ИИ", aiSummary(), "settings.ai");
     settingsRow("Напоминания и уведомления", reminderSummary(), "settings.reminders");
     settingsRow("Помощник заметок", assistantSummary(), "settings.assistant");
+    content.addView(button(getString(R.string.system_assistant_title), false,
+        this::chooseSystemAssistant));
     content.addView(button("Глобальная сортировка", false, this::showGlobalSort));
     gap(content, 10);
     settingsRow("Синхронизация", PeerSync.summary(this), "settings.sync");
@@ -8383,6 +8914,11 @@ public final class MainActivity extends Activity
         "Приложение",
         "Внешний вид, данные · версия " + appVersion(),
         "settings.app");
+  }
+
+  private void chooseSystemAssistant() {
+    if (!AssistantShortcutActivity.openAssistantSettings(this))
+      toast(getString(R.string.choose_system_assistant));
   }
 
   private void showGlobalSort() {
@@ -8749,6 +9285,26 @@ public final class MainActivity extends Activity
 
   // ---- Напоминания и уведомления ----
 
+  private void urgentNotificationSettings() {
+    Switch enabled = toggle("Тревожные уведомления", prefs.getBoolean(UrgentNotifications.ENABLED, false));
+    TextView lead = choiceRow("Опережение тревожного уведомления", UrgentNotifications.labels(false),
+        UrgentNotifications.index(UrgentNotifications.defaultLead(this)), index -> {
+          prefs.edit().putInt(UrgentNotifications.LEAD, UrgentNotifications.minutes(index)).apply();
+          io.execute(() -> UrgentNotifications.restore(getApplicationContext()));
+        });
+    content.addView(enabled);
+    secondary(content, "Эксперимент. Перед сроком открытой заметки с галочкой «Важно»"
+        + " приходят две короткие вибрации и одна длинная.");
+    content.addView(lead);
+    lead.setVisibility(enabled.isChecked() ? View.VISIBLE : View.GONE);
+    enabled.setOnCheckedChangeListener((v, checked) -> {
+      buzz(0);
+      prefs.edit().putBoolean(UrgentNotifications.ENABLED, checked).apply();
+      lead.setVisibility(checked ? View.VISIBLE : View.GONE);
+      io.execute(() -> UrgentNotifications.restore(getApplicationContext()));
+    });
+  }
+
   private void settingsReminders() {
     subHeader("Напоминания и уведомления");
     reliabilityBox = column();
@@ -8777,6 +9333,8 @@ public final class MainActivity extends Activity
                 + " или на завтра, 9:00. Если телефон был выключен в нужное время, напоминание"
                 + " придёт как пропущенное при включении или открытии приложения (за последние 7"
                 + " дней). После принудительной остановки приложения откройте его снова."));
+    gap(content, 12);
+    urgentNotificationSettings();
     gap(content, 12);
     Switch calendar = toggle("Синхронизация с календарём", CalendarSync.enabled(this));
     TextView calendarStatus = secondary(content, "");
@@ -8949,7 +9507,16 @@ public final class MainActivity extends Activity
     gap(content, 10);
     content.addView(button("Проверить сейчас", false, this::manualAnalysis));
     checkInSettings();
+    agentMemorySettings();
     section("Эксперименты", true);
+    Switch motion = toggle("Анимация ответов в ИИ-чате", prefs.getBoolean(CHAT_MOTION, false));
+    motion.setOnCheckedChangeListener((v, checked) -> {
+      buzz(0);
+      prefs.edit().putBoolean(CHAT_MOTION, checked).apply();
+    });
+    content.addView(motion);
+    secondary(content, "Ответы печатаются постепенно. Этапы видны в первом запросе нового чата,"
+        + " в чате по плану и при отправке изображений.");
     Switch attention = toggle("Баллы внимания помощника", prefs.getBoolean("attentionPoints", false));
     attention.setOnCheckedChangeListener(
         (v, checked) -> {
@@ -8966,6 +9533,47 @@ public final class MainActivity extends Activity
   }
 
   /** Помощник сам пишет первым и по ситуации расспрашивает о делах и планах. */
+  private void agentMemorySettings() {
+    section("Память Агента", true);
+    AgentMemory memory = new AgentMemory(store);
+    Switch enabled = toggle("Запоминать сведения между чатами", memory.generation() >= 0);
+    enabled.setOnCheckedChangeListener((view, checked) -> memory.enable(checked));
+    content.addView(enabled);
+    secondary(content, "Агент запоминает устойчивые сведения из ваших сообщений и заметок."
+        + " Подходящие факты используются в запросах к Polza.AI. Память передаётся"
+        + " при обмене, если включена на обоих устройствах.");
+    content.addView(quietAction("Что запомнил Агент", this::showAgentMemory));
+  }
+
+  private void showAgentMemory() {
+    AgentMemory memory = new AgentMemory(store);
+    List<AgentMemory.Fact> facts = memory.facts();
+    Ask dialog = new Ask(this).setTitle("Память Агента").setNegativeButton("Закрыть", null)
+        .setNeutralButton("Очистить память", (view, which) ->
+            new Ask(this).setTitle("Очистить память Агента?")
+                .setMessage("Сохранённые сведения будут удалены. Удаления передадутся при обмене.")
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Очистить", (d, w) -> memory.clear()).show());
+    if (facts.isEmpty()) {
+      dialog.setMessage("Пока нет сохранённых сведений.").show();
+      return;
+    }
+    String[] labels = new String[facts.size()];
+    for (int i = 0; i < facts.size(); i++) {
+      AgentMemory.Fact fact = facts.get(i);
+      labels[i] = fact.text() + "\n" + memory.sourceLabel(fact);
+    }
+    dialog.setItems(labels, (view, index) -> {
+      AgentMemory.Fact fact = facts.get(index);
+      new Ask(this).setTitle("Забыть сведения?").setMessage(labels[index])
+          .setNegativeButton("Отмена", null)
+          .setPositiveButton("Забыть", (d, w) -> {
+            memory.forget(fact.uid());
+            showAgentMemory();
+          }).show();
+    }).show();
+  }
+
   private void checkInSettings() {
     section("Вопросы о планах", true);
     Switch ask = toggle("Помощник спрашивает о планах", CheckInJob.enabled(this));
@@ -9327,6 +9935,7 @@ public final class MainActivity extends Activity
   private void settingsApp() {
     subHeader("Приложение");
     settingsRow("Что нового", "История изменений · версия " + appVersion(), "settings.changelog");
+    if ("app.fastnotes".equals(getPackageName())) appUpdatePanel();
     section("Внешний вид", false);
     secondary(content, "Тема");
     gap(content, 6);
@@ -9434,6 +10043,122 @@ public final class MainActivity extends Activity
             + "Заметки и чаты хранятся на устройстве. API-ключ зашифрован Android Keystore."
             + " Удаление приложения удалит локальные данные; предварительно экспортируйте"
             + " заметки.");
+  }
+
+  private void appUpdatePanel() {
+    gap(content, 8);
+    updateStatus = text("", 15, INK);
+    updateStatus.setTypeface(null, Typeface.BOLD);
+    updateStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+    content.addView(updateStatus);
+    updateProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+    updateProgress.setMax(100);
+    updateProgress.setProgressTintList(android.content.res.ColorStateList.valueOf(FILL));
+    updateProgress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(FILL));
+    updateProgress.setContentDescription("Ход обновления");
+    content.addView(updateProgress, new LinearLayout.LayoutParams(-1, dp(12)));
+    updateDetail = secondary(content, "");
+    updateAction = button("", true, () -> {
+      if (updates.state().phase() == AppUpdateFlow.Phase.READY
+          || updates.state().phase() == AppUpdateFlow.Phase.IDLE) installAppUpdate();
+      else updates.download(this);
+    });
+    content.addView(updateAction);
+    updateCheck = button("Проверить обновления", false, () -> updates.check(this));
+    content.addView(updateCheck);
+    refreshAppUpdate();
+  }
+
+  private void refreshAppUpdate() {
+    AppUpdateFlow.State state = updates.state();
+    AppUpdateManifest update = state.update();
+    if (state.phase() == AppUpdateFlow.Phase.READY) pendingUpdateApk = update.apkName();
+    if (updateStatus == null) return;
+
+    boolean savedApk = state.phase() == AppUpdateFlow.Phase.IDLE && !pendingUpdateApk.isEmpty();
+    String status = switch (state.phase()) {
+      case IDLE -> savedApk ? "Обновление готово к установке" : "";
+      case CHECKING -> "Проверяем обновления…";
+      case CHECK_FINISHED -> state.detail();
+      case CHECK_FAILED -> "Не удалось проверить обновления";
+      case AVAILABLE -> "Доступно обновление " + update.versionName();
+      case CONNECTING -> "Подключаемся для скачивания…";
+      case RETRYING -> "Соединение прервалось. Повторяем скачивание…";
+      case DOWNLOADING -> "Скачиваем обновление " + update.versionName();
+      case VERIFYING -> "Проверяем скачанный файл…";
+      case READY -> "Обновление " + update.versionName() + " готово к установке";
+      case DOWNLOAD_FAILED -> "Не удалось скачать или проверить обновление";
+    };
+    boolean downloading = state.phase() == AppUpdateFlow.Phase.DOWNLOADING;
+    int percent = downloading ? (int) (state.downloaded() * 100 / update.size()) : 0;
+    String detail = switch (state.phase()) {
+      case CHECK_FAILED, DOWNLOAD_FAILED -> state.detail();
+      case AVAILABLE -> "Размер загрузки — " + updateSize(update.size());
+      case DOWNLOADING -> percent + "% · " + updateSize(state.downloaded())
+          + " из " + updateSize(update.size());
+      case READY -> "После нажатия «Установить» Android попросит подтвердить обновление.";
+      default -> "";
+    };
+    String action = switch (state.phase()) {
+      case AVAILABLE -> "Скачать обновление";
+      case DOWNLOAD_FAILED -> "Скачать ещё раз";
+      case READY -> "Установить";
+      case IDLE -> savedApk ? "Установить" : "";
+      default -> "";
+    };
+    if (!status.contentEquals(updateStatus.getText())) updateStatus.setText(status);
+    updateStatus.setVisibility(status.isEmpty() ? View.GONE : View.VISIBLE);
+    updateStatus.setTextColor(state.phase() == AppUpdateFlow.Phase.CHECK_FAILED
+        || state.phase() == AppUpdateFlow.Phase.DOWNLOAD_FAILED ? RED : INK);
+    updateProgress.setVisibility(state.busy() ? View.VISIBLE : View.GONE);
+    updateProgress.setIndeterminate(state.busy() && !downloading);
+    if (downloading) updateProgress.setProgress(percent);
+    updateDetail.setText(detail);
+    updateDetail.setVisibility(detail.isEmpty() ? View.GONE : View.VISIBLE);
+    updateAction.setText(action);
+    updateAction.setVisibility(action.isEmpty() ? View.GONE : View.VISIBLE);
+    updateCheck.setVisibility(state.busy() ? View.GONE : View.VISIBLE);
+  }
+
+  private String updateSize(long bytes) {
+    return android.text.format.Formatter.formatShortFileSize(this, bytes);
+  }
+
+  private void installAppUpdate() {
+    File apk = new File(new File(getCacheDir(), "updates"), pendingUpdateApk);
+    if (!pendingUpdateApk.matches("mimohodom-[0-9]+\\.[0-9]+\\.[0-9]+-debug\\.apk")
+        || !apk.isFile()) {
+      pendingUpdateApk = "";
+      updates.missingApk();
+      refreshAppUpdate();
+      toast("Скачайте обновление ещё раз");
+      return;
+    }
+    try {
+      if (!getPackageManager().canRequestPackageInstalls()) {
+        new Ask(this).setTitle("Разрешить установку обновлений?")
+            .setMessage("В системных настройках разрешите Мимоходом устанавливать APK."
+                + " Затем Android попросит подтвердить обновление.")
+            .setNegativeButton("Позже", null)
+            .setPositiveButton("Настройки", (d, w) -> {
+              try {
+                startActivityForResult(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    android.net.Uri.parse("package:" + getPackageName())), UPDATE_INSTALL_PERMISSION);
+              } catch (android.content.ActivityNotFoundException e) {
+                toast("Не удалось открыть разрешение на установку");
+              }
+            })
+            .show();
+        return;
+      }
+      android.net.Uri uri = androidx.core.content.FileProvider.getUriForFile(
+          this, getPackageName() + ".files", apk);
+      startActivity(new Intent(Intent.ACTION_VIEW)
+          .setDataAndType(uri, "application/vnd.android.package-archive")
+          .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+    } catch (android.content.ActivityNotFoundException | SecurityException e) {
+      toast("Android не смог открыть установщик обновления");
+    }
   }
 
   private void settingsChangelog() {
@@ -9557,6 +10282,11 @@ public final class MainActivity extends Activity
   @Override
   protected void onActivityResult(int request, int result, Intent data) {
     super.onActivityResult(request, result, data);
+    if (request == UPDATE_INSTALL_PERMISSION) {
+      if (getPackageManager().canRequestPackageInstalls() && !pendingUpdateApk.isEmpty())
+        installAppUpdate();
+      return;
+    }
     if (request == 89 && result == RESULT_OK && data != null && data.getData() != null) {
       android.net.Uri uri = data.getData();
       toast("Копирую GGUF в приложение. Большая модель может занять несколько минут.");
@@ -9627,17 +10357,24 @@ public final class MainActivity extends Activity
     }
   }
 
+  private boolean chatImagesReady(long chatId) {
+    if (!chatImageImports.contains(chatId)) return true;
+    toast("Дождитесь подготовки изображений");
+    return false;
+  }
+
   /**
    * Сжимает выбранные или снятые картинки и прикрепляет их к заметке или новому сообщению чата.
    * Лишние сверх лимита пропускаются, об этом сообщается одним уведомлением.
    */
   private void attachImages(
       List<Uri> uris, String targetPage, long target, java.io.File temporary) {
+    boolean chatTarget = targetPage.equals("chat");
+    if (chatTarget) chatImageImports.add(target);
     toast(uris.size() > 1 ? "Подготавливаю изображения…" : "Подготавливаю изображение…");
     io.execute(
         () -> {
           int added = 0, failed = 0, skipped = 0;
-          boolean chatTarget = targetPage.equals("chat");
           String list = "";
           try {
             // Источник правды для заметки — черновик, его редактор ведёт при каждом изменении;
@@ -9679,7 +10416,11 @@ public final class MainActivity extends Activity
           int addedNow = added, failedNow = failed, skippedNow = skipped;
           runOnUiThread(
               () -> {
-                if (isDestroyed()) return;
+                if (chatTarget) chatImageImports.remove(target);
+                if (isDestroyed()) {
+                  if (chatTarget && addedNow > 0) ChatRunner.changed();
+                  return;
+                }
                 if (failedNow > 0)
                   toast(
                       addedNow == 0
@@ -10498,6 +11239,14 @@ public final class MainActivity extends Activity
     }
 
     void show() {
+      show(false);
+    }
+
+    void showAbove() {
+      show(true);
+    }
+
+    private void show(boolean above) {
       if (items.isEmpty()) return;
       FrameLayout outer = new FrameLayout(MainActivity.this);
       int shadow = dp(12);
@@ -10535,13 +11284,19 @@ public final class MainActivity extends Activity
             });
         card.addView(row, new LinearLayout.LayoutParams(-1, -2));
       }
-      window.showAsDropDown(anchor, shadow, -anchor.getHeight() / 2 - shadow, Gravity.END);
+      int offset = -anchor.getHeight() / 2 - shadow;
+      if (above) {
+        int unspecified = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED);
+        outer.measure(unspecified, unspecified);
+        offset = -anchor.getHeight() - outer.getMeasuredHeight() + shadow - dp(8);
+      }
+      window.showAsDropDown(anchor, shadow, offset, Gravity.END);
       if (android.animation.ValueAnimator.areAnimatorsEnabled()) {
         card.setAlpha(0);
         card.setScaleX(0.95f);
         card.setScaleY(0.95f);
         card.setPivotX(card.getMeasuredWidth());
-        card.setPivotY(0);
+        card.setPivotY(above ? card.getMeasuredHeight() : 0);
         card.animate()
             .alpha(1)
             .scaleX(1)
@@ -11350,6 +12105,19 @@ public final class MainActivity extends Activity
             c.drawCircle(4, y, .5f, paint);
             c.drawLine(9, y, 21, y, paint);
           }
+        }
+        case "more" -> {
+          paint.setStyle(Paint.Style.FILL);
+          for (int x = 5; x <= 19; x += 7) c.drawCircle(x, 12, 1.6f, paint);
+          paint.setStyle(Paint.Style.STROKE);
+        }
+        case "sort" -> {
+          c.drawLine(3, 5, 13, 5, paint);
+          c.drawLine(3, 10, 11, 10, paint);
+          c.drawLine(3, 15, 9, 15, paint);
+          c.drawLine(17, 5, 17, 19, paint);
+          c.drawLine(13, 15, 17, 19, paint);
+          c.drawLine(17, 19, 21, 15, paint);
         }
         case "folder" -> {
           Path outline = new Path();

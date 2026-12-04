@@ -88,9 +88,10 @@ pub fn review_start(app: &Arc<App>, manual: bool) -> Result<()> {
 }
 
 fn review_work(app: &Arc<App>, manual: bool, cfg: &chat::Settings) -> Result<()> {
-    let (batch, total, failed, unlimited) = {
+    let (batch, total, failed, unlimited, privacy) = {
         let st = app.store.lock().unwrap();
-        (st.review_batch(manual)?, st.count_notes()?, st.failed_count()?, st.setting("ai.unlimited").as_deref() == Some("1"))
+        (st.review_batch(manual)?, st.count_notes()?, st.failed_count()?,
+            st.setting("ai.unlimited").as_deref() == Some("1"), st.privacy_revision()?)
     };
     if batch.is_empty() {
         // Фоновый пустой запуск ничего не пишет в историю: он случается каждые шесть часов.
@@ -110,6 +111,7 @@ fn review_work(app: &Arc<App>, manual: bool, cfg: &chat::Settings) -> Result<()>
     }
     {
         let st = app.store.lock().unwrap();
+        st.require_privacy_revision(privacy)?;
         if !st.reserve_budget(&today(), unlimited)? {
             st.log("Дневной лимит: 4 пакета. Следующая проверка — завтра. Лимит можно снять в настройках помощника.")?;
             return Ok(());
@@ -124,6 +126,7 @@ fn review_work(app: &Arc<App>, manual: bool, cfg: &chat::Settings) -> Result<()>
     let proposals = review::proposals(&batch, model_proposals)?;
     let (outcome, merges, failed_left) = {
         let st = app.store.lock().unwrap();
+        st.require_privacy_revision(privacy)?;
         let outcome = st.finish_review(&batch, proposals, &results)?;
         let merges = st.pending_proposals()?.iter().filter(|p| p["type"] == "merge").count();
         (outcome, merges, st.failed_count()?)
@@ -185,14 +188,14 @@ pub fn summary_start(app: &Arc<App>, proposal: i64) -> Result<()> {
 
 fn summary_work(app: &Arc<App>, id: i64, cfg: &chat::Settings) -> Result<()> {
     let stale = || anyhow!("Исходники изменились. Запустите новую проверку.");
-    let (p, sources) = {
+    let (p, sources, privacy) = {
         let st = app.store.lock().unwrap();
         let (p, state) = st.proposal(id)?;
         if state != "pending" || !st.sources_current(&p) {
             return Err(stale());
         }
         let sources = st.proposal_sources(&p)?;
-        (p, sources)
+        (p, sources, st.privacy_revision()?)
     };
     let mut version = String::from("summary-v1");
     for n in &sources {
@@ -208,6 +211,7 @@ fn summary_work(app: &Arc<App>, id: i64, cfg: &chat::Settings) -> Result<()> {
     while cursor < fragments.len() {
         let (payload, consumed) = {
             let st = app.store.lock().unwrap();
+            st.require_privacy_revision(privacy)?;
             let (p, _) = st.proposal(id)?;
             if !st.sources_current(&p) {
                 return Err(stale());
@@ -226,7 +230,11 @@ fn summary_work(app: &Arc<App>, id: i64, cfg: &chat::Settings) -> Result<()> {
         progress["ready"] = json!(cursor == fragments.len());
         progress["title"] = json!(title);
         progress["body"] = json!(body);
-        app.store.lock().unwrap().save_summary(id, &progress)?;
+        let st = app.store.lock().unwrap();
+        st.require_privacy_revision(privacy)?;
+        let (p, state) = st.proposal(id)?;
+        if state != "pending" || !st.sources_current(&p) { return Err(stale()); }
+        st.save_summary(id, &progress)?;
     }
     if progress["body"].as_str().unwrap_or("").is_empty() {
         return Err(anyhow!("В исходниках нет текста для выжимки."));
@@ -273,12 +281,21 @@ pub fn checkin_compose(app: &Arc<App>, cfg: &chat::Settings) -> Result<i64> {
         app.store.lock().unwrap().set_setting("checkin.missed", &streak.to_string())?;
         return Ok(0);
     }
-    let prompt = {
+    let (prompt, sources, privacy) = {
         let st = app.store.lock().unwrap();
-        let events: Vec<String> = st.upcoming(now, 8)?.into_iter().map(|(at, title)| checkin::event_line(at, now, &Local, &title)).collect();
-        let recent: Vec<String> = st.recent_notes(6)?.into_iter().map(|(t, b)| checkin::recent_line(&t, &text::excerpt(&b, "", 200))).collect();
-        let past: Vec<String> = st.past_questions(3)?.into_iter().map(|(q, a)| checkin::past_line(&q, &a)).collect();
-        checkin::prompt(now, &Local, &chat::zone(), &events, &recent, &past)
+        let upcoming = st.upcoming(now, 8)?;
+        let notes = st.recent_notes(6)?;
+        let questions = st.past_questions(3)?;
+        let events: Vec<_> = upcoming.iter().map(|(_, at, title)| checkin::event_line(*at, now, &Local, title)).collect();
+        let recent: Vec<_> = notes.iter().map(|(_, t, b)| checkin::recent_line(t, &text::excerpt(b, "", 200))).collect();
+        let past: Vec<_> = questions.iter().map(|(q, a, _)| checkin::past_line(q, a)).collect();
+        let mut sources: Vec<_> = upcoming.iter().map(|(id, _, title)|
+            json!({"id":id,"title":title,"contextOnly":true})).collect();
+        sources.extend(notes.iter().map(|(id, title, _)| json!({"id":id,"title":title,"contextOnly":true})));
+        sources.extend(questions.into_iter().flat_map(|(_, _, sources)| sources));
+        let mut seen = std::collections::HashSet::new();
+        sources.retain(|source| seen.insert(source["id"].as_i64()));
+        (checkin::prompt(now, &Local, &chat::zone(), &events, &recent, &past), sources, st.privacy_revision()?)
     };
     let payload = json!({
         "model": cfg.model,
@@ -295,7 +312,9 @@ pub fn checkin_compose(app: &Arc<App>, cfg: &chat::Settings) -> Result<i64> {
         return Err(anyhow!("Модель не составила вопрос."));
     }
     let st = app.store.lock().unwrap();
-    let chat = st.new_assistant_chat(&policy::auto_title("", &question), &question)?;
+    st.require_privacy_revision(privacy)?;
+    if !st.ai_sources_allowed(&sources)? { return Err(anyhow!("Доступ к источникам изменился.")); }
+    let chat = st.new_assistant_chat(&policy::auto_title("", &question), &question, &sources)?;
     st.set_setting("checkin.last", &now.to_string())?;
     st.set_setting("checkin.chat", &chat.to_string())?;
     st.set_setting("checkin.missed", &streak.to_string())?;
@@ -398,10 +417,15 @@ pub fn summary(app: &App) -> Value {
     let st = app.store.lock().unwrap();
     let suggestions = st.pending_suggestions(now).map(|v| v.len()).unwrap_or(0);
     let proposals = st.pending_proposals().map(|v| v.len()).unwrap_or(0);
+    let phone_offers = crate::sync::assistant::cards(&st)
+        .map(|cards| cards.iter().filter(|card| card["type"].is_string()
+            && card["type"] != "clarify_answered" && card["pending"] == false).count())
+        .unwrap_or(0);
     let status = st.log_list().ok().and_then(|l| l.first().map(|(_, t)| t.clone())).unwrap_or_default();
     json!({
         "suggestions": suggestions,
         "proposals": proposals,
+        "phone_offers": phone_offers,
         "status": status,
         "label": if status.is_empty() { String::new() } else { review::status_label(&status).to_string() },
     })

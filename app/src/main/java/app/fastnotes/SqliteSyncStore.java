@@ -20,6 +20,22 @@ import org.json.JSONObject;
  * desktop/core/src/sync/engine.rs.
  */
 public final class SqliteSyncStore implements SyncStore {
+  @Override public long memoryGeneration() {
+    return new AgentMemory(store).generation();
+  }
+
+  @Override public long[] memoryProgress(String peer) {
+    return new AgentMemory(store).progress(peer);
+  }
+
+  @Override public MemoryBatch collectMemory(long since) throws JSONException {
+    return new AgentMemory(store).collect(since);
+  }
+
+  @Override public boolean receiveMemory(
+      String peer, long generation, long sent, long received, JSONArray records) {
+    return new AgentMemory(store).receive(peer, generation, sent, received, records);
+  }
   private final Store store;
 
   public SqliteSyncStore(Store store) {
@@ -66,7 +82,7 @@ public final class SqliteSyncStore implements SyncStore {
   }
 
   /** Новый (ts, seq) для локального изменения, как в триггерах. */
-  private long[] stampLocal() {
+  long[] stampLocal() {
     db().execSQL(
             "UPDATE sync_meta SET seq=seq+1,"
                 + " hlc=max(hlc+1, CAST((julianday('now')-2440587.5)*86400000 AS INTEGER)) WHERE"
@@ -183,16 +199,18 @@ public final class SqliteSyncStore implements SyncStore {
   public Batch collect(long since, String exclude, int limit, boolean allFolders) {
     stampPending();
     stampStacks();
+    new AssistantSync(store, this).refresh();
     long snapshot = currentSeq();
     List<Item> items = new ArrayList<>();
     collectChats(since, snapshot, exclude, limit, items);
+    collectAssistant(since, snapshot, exclude, limit, items);
     try (Cursor c =
         db().rawQuery(
                 "SELECT n.uid,n.title,n.body,n.created,n.updated,n.reminder,n.repeat_mode,"
                     + "n.lead_minutes,n.image,n.title_auto,"
                     + "(n.ai_checked=n.updated AND n.ai_failed=0 AND n.ai_checked<>0),n.metadata,"
                     + "n.sync_ts,n.sync_seq,ifnull((SELECT uid FROM folders f WHERE f.id=n.folder),''),"
-                    + "n.plan,n.trashed,n.reminder_times"
+                    + "n.plan,n.trashed,n.reminder_times,n.important,n.important_done,n.urgent_lead"
                     + " FROM notes n WHERE n.sync_seq>? AND n.sync_seq<=? AND n.sync_from<>?"
                     + " ORDER BY n.sync_seq LIMIT ?",
                 new String[] {"" + since, "" + snapshot, exclude, "" + (limit + 1)})) {
@@ -215,6 +233,9 @@ public final class SqliteSyncStore implements SyncStore {
         r.plan = c.getString(15);
         r.trashed = c.getLong(16);
         r.reminderTimes = c.getString(17);
+        r.important = c.getInt(18) != 0;
+        r.importantDone = c.getInt(19) != 0;
+        r.urgentLead = c.getInt(20);
         items.add(new Item(c.getLong(13), r));
       }
     }
@@ -264,6 +285,29 @@ public final class SqliteSyncStore implements SyncStore {
     return batch;
   }
 
+  private void collectAssistant(long since, long snapshot, String peer, int limit, List<Item> items) {
+    try (Cursor rows = db().rawQuery(
+        "SELECT uid,body,ts,seq,'" + AssistantSync.OFFER + "' FROM assistant_offers WHERE seq>? AND seq<=?"
+            + " UNION ALL SELECT uid,body,ts,seq,'" + AssistantSync.RECEIPT + "' FROM assistant_receipts"
+            + " WHERE seq>? AND seq<=? AND peer=? ORDER BY seq LIMIT ?",
+        new String[] {"" + since, "" + snapshot, "" + since, "" + snapshot, peer, "" + (limit + 1)})) {
+      while (rows.moveToNext()) {
+        SyncRecord record = new SyncRecord();
+        record.uid = rows.getString(0);
+        record.body = rows.getString(1);
+        record.ts = rows.getLong(2);
+        record.kind = rows.getString(4);
+        record.deleted = record.body.isEmpty();
+        items.add(new Item(rows.getLong(3), record));
+      }
+    }
+  }
+
+  @Override
+  public boolean enableAssistant(String peer) {
+    return new AssistantSync(store, this).enable(peer);
+  }
+
   // ---------- приём ----------
 
   @Override
@@ -293,6 +337,9 @@ public final class SqliteSyncStore implements SyncStore {
     } finally {
       db.endTransaction();
     }
+    AssistantSync assistant = new AssistantSync(store, this);
+    for (SyncRecord r : records)
+      if (AssistantSync.DECISION.equals(r.kind)) count(stats, assistant.decide(peer, r));
     return stats;
   }
 
@@ -380,11 +427,12 @@ public final class SqliteSyncStore implements SyncStore {
   /** 0 — пропущено, 1 — принято, 2 — принято с копией при конфликте. */
   private int applyNote(String peer, long sentSeq, SyncRecord r, Stats stats) {
     SQLiteDatabase db = db();
-    long localId = -1, localTs = 0, localSeq = 0, localFolder = 0;
+    long localId = -1, localTs = 0, localSeq = 0, localFolder = 0, localReminder = 0;
+    boolean localImportant = false;
     String localTitle = "", localBody = "", localImage = "";
     try (Cursor c =
         db.rawQuery(
-            "SELECT id,sync_ts,sync_seq,title,body,image,folder FROM notes WHERE uid=?",
+            "SELECT id,sync_ts,sync_seq,title,body,image,folder,important,reminder FROM notes WHERE uid=?",
             new String[] {r.uid})) {
       if (c.moveToFirst()) {
         localId = c.getLong(0);
@@ -394,6 +442,8 @@ public final class SqliteSyncStore implements SyncStore {
         localBody = c.getString(4);
         localImage = c.getString(5);
         localFolder = c.getLong(6);
+        localImportant = c.getInt(7) != 0;
+        localReminder = c.getLong(8);
       }
     }
     if (r.deleted) {
@@ -445,6 +495,11 @@ public final class SqliteSyncStore implements SyncStore {
     v.put("suggestion_times", "");
     if (r.plan != null) v.put("plan", r.plan);
     if (r.trashed != null) v.put("trashed", r.trashed);
+    boolean important = r.important == null ? localImportant : r.important;
+    if (r.important != null) v.put("important", important ? 1 : 0);
+    if (!important) v.put("important_done", 0);
+    else if (r.importantDone != null) v.put("important_done", r.importantDone ? 1 : 0);
+    if (r.urgentLead != null) v.put("urgent_lead", UrgentNotifications.cleanLead(r.urgentLead));
     // Список дат нужен только серии «по списку»; запись без поля (компьютер) свой список не трогает.
     if (r.repeat != ReminderPolicy.REPEAT_LIST || r.reminder == 0) v.put("reminder_times", "");
     else if (r.reminderTimes != null)
@@ -473,6 +528,8 @@ public final class SqliteSyncStore implements SyncStore {
       }
       v.put("sync_seq", stampRemote(r.ts));
       db.update("notes", v, "id=?", new String[] {"" + localId});
+      if (localImportant && (!important || localReminder != r.reminder
+          || (r.trashed != null && r.trashed > 0))) stats.urgentCancelled.add(localId);
     } else {
       v.put("uid", r.uid);
       v.put("sync_seq", stampRemote(r.ts));
@@ -492,11 +549,11 @@ public final class SqliteSyncStore implements SyncStore {
 
   // ---------- чаты, сообщения, стопки ----------
 
-  private String noteUid(String id) {
+  String noteUid(String id) {
     return text("SELECT uid FROM notes WHERE id=?", id);
   }
 
-  private long noteId(String uid) {
+  long noteId(String uid) {
     return uid.isEmpty() ? 0 : scalar("SELECT id FROM notes WHERE uid=?", uid);
   }
 

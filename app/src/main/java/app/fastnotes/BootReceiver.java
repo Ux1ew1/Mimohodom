@@ -15,6 +15,9 @@ public final class BootReceiver extends BroadcastReceiver {
     new Thread(
             () -> {
               try (Store store = new Store(c)) {
+                boolean paired = !new SqliteSyncStore(store).peers().isEmpty();
+                PeerSyncJob.configure(c, paired);
+                if (paired) PeerSyncJob.enqueue(c);
                 java.util.List<Note> notes = store.notes();
                 for (Note n : notes)
                   if (n.reminder > System.currentTimeMillis()) Reminders.schedule(c, n);
@@ -23,6 +26,7 @@ public final class BootReceiver extends BroadcastReceiver {
                 CheckInJob.arm(c);
                 // Напоминания, время которых прошло, пока телефон был выключен.
                 Reminders.deliverMissed(c, notes);
+                TodayWidget.refresh(c);
               } finally {
                 pending.finish();
               }

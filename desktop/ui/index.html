@@ -12,6 +12,7 @@
     <div class="brand">Мимоходом</div>
     <nav>
       <button class="nav" data-view="notes" id="nav-notes">Заметки</button>
+      <button class="nav" data-view="today">Сегодня</button>
       <button class="nav" data-view="calendar" id="nav-calendar"><span>Календарь</span><span class="badge hidden" id="cal-badge" title="Сработавшие напоминания"></span></button>
       <button class="nav" data-view="chat" id="nav-chat">ИИ-чат</button>
       <button class="nav" data-view="assistant" id="nav-assistant"><span>Помощник</span><span class="badge hidden" id="assist-badge"></span></button>
@@ -20,9 +21,11 @@
     <div class="section-title">Папки</div>
     <div id="folders"></div>
     <button class="link" id="new-folder">+ Новая папка</button>
+    <button class="link" id="global-sort">Глобальная сортировка</button>
     <div class="spacer"></div>
     <div id="video-pill" class="pill hidden" role="status"></div>
     <div id="sync-pill" class="pill" title="Состояние синхронизации"></div>
+    <button id="update-available" class="link hidden">Доступно обновление</button>
     <div id="app-version" class="version" title="Версия приложения"></div>
   </aside>
 
@@ -30,6 +33,11 @@
     <section id="view-notes" class="view">
       <header class="bar">
         <input id="search" type="search" placeholder="Поиск по заметкам" autocomplete="off">
+        <select id="note-order" class="field" aria-label="Порядок заметок">
+          <option value="updated">По последней правке</option>
+          <option value="created-newest">Сначала новые</option>
+          <option value="created-oldest">Сначала старые</option>
+        </select>
         <button class="icon-btn" id="toggle-layout" title="Список или плитка" aria-label="Список или плитка">▦</button>
         <button class="primary" id="new-note">Новая заметка</button>
       </header>
@@ -39,6 +47,7 @@
       </div>
     </section>
 
+    <section id="view-today" class="view hidden"><div class="settings" id="today"></div></section>
     <section id="view-calendar" class="view hidden">
       <div class="cal-wrap" id="calendar"></div>
     </section>
@@ -47,6 +56,12 @@
       <div class="chat-split">
         <div class="chat-list">
           <button class="compact" id="new-chat">Новый чат</button>
+          <input id="chat-search" class="field" type="search" placeholder="Поиск по перепискам" aria-label="Поиск по перепискам">
+          <div id="chat-filters" class="chat-filters" role="group" aria-label="Фильтр чатов">
+            <button class="compact" data-chat-filter="all" aria-pressed="true">Все</button>
+            <button class="compact" data-chat-filter="mine" aria-pressed="false">Мои</button>
+            <button class="compact" data-chat-filter="notes" aria-pressed="false">По заметкам</button>
+          </div>
           <div id="chats"></div>
         </div>
         <div class="chat-main" id="chat-main"></div>
@@ -64,6 +79,7 @@
 </div>
 <div id="toast" class="toast hidden"></div>
 <div id="modal" class="modal hidden"></div>
+<script src="note-format.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

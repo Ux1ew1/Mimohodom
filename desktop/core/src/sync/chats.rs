@@ -162,6 +162,13 @@ pub fn collect_items(store: &Store, since: i64, snapshot: i64, exclude: &str, li
                     title: r.get(1)?,
                     created: r.get(2)?,
                     checkin: r.get::<_, i64>(3)? == 1,
+                    origin: match r.get::<_, i64>(3)? {
+                        1 => Some("agent".into()),
+                        2 => Some("note".into()),
+                        3 => Some("plan".into()),
+                        _ if !r.get::<_, String>(6)?.is_empty() => Some("note".into()),
+                        _ => None,
+                    },
                     ts: r.get(4)?,
                     note: Some(r.get(6)?),
                     lead: -1,
@@ -198,7 +205,7 @@ pub fn collect_items(store: &Store, since: i64, snapshot: i64, exclude: &str, li
                     role,
                     body: body_out(store, &body),
                     sources: sources_out(store, &sources),
-                    draft,
+                    draft: if local_command(&draft) { String::from(r#"{"device":true}"#) } else { draft },
                     created,
                     lead: -1,
                     ..Default::default()
@@ -285,6 +292,7 @@ fn apply_chat(store: &Store, peer: &str, r: &Record) -> Result<bool> {
     if r.deleted {
         match local {
             Some((id, ts)) if r.ts > ts => {
+                store.conn.execute("DELETE FROM settings WHERE k=(SELECT 'ai.chatModel.' || uid FROM chats WHERE id=?1)", [id])?;
                 store.conn.execute("DELETE FROM chats WHERE id=?1", params![id])?;
                 // Триггер оставил свой ts; чужое надгробие заменяет его.
                 put_tombstone(store, "chat", &r.uid, r.ts, peer)?;
@@ -307,6 +315,14 @@ fn apply_chat(store: &Store, peer: &str, r: &Record) -> Result<bool> {
         store.conn.execute("DELETE FROM tombstones WHERE kind='chat' AND uid=?1", params![r.uid])?;
     }
     let title = if r.title.trim().is_empty() { "Чат".to_string() } else { r.title.trim().to_string() };
+    let kind = match r.origin.as_deref() {
+        Some("agent") => Some(1),
+        Some("note") => Some(2),
+        Some("plan") => Some(3),
+        Some("user") => Some(0),
+        _ if r.checkin => Some(1),
+        _ => None,
+    };
     match local {
         Some((id, ts)) => {
             if r.ts <= ts {
@@ -314,9 +330,9 @@ fn apply_chat(store: &Store, peer: &str, r: &Record) -> Result<bool> {
             }
             let seq = store.stamp_remote(r.ts)?;
             store.conn.execute(
-                "UPDATE chats SET title=?2,created=?3,kind=CASE WHEN ?4=1 THEN 1 ELSE kind END,
+                "UPDATE chats SET title=?2,created=?3,kind=coalesce(?4,kind),
                  sync_ts=?5,sync_seq=?6,sync_from=?7,linked_note_uid=coalesce(?8,linked_note_uid) WHERE id=?1",
-                params![id, title, r.created, r.checkin as i64, r.ts, seq, peer, r.note],
+                params![id, title, r.created, kind, r.ts, seq, peer, r.note],
             )?;
         }
         None => {
@@ -324,7 +340,7 @@ fn apply_chat(store: &Store, peer: &str, r: &Record) -> Result<bool> {
             store.conn.execute(
                 "INSERT INTO chats(title,created,kind,uid,sync_ts,sync_seq,sync_from,linked_note_uid)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-                params![title, r.created, r.checkin as i64, r.uid, r.ts, seq, peer,
+                params![title, r.created, kind.unwrap_or(0), r.uid, r.ts, seq, peer,
                     r.note.as_deref().unwrap_or("")],
             )?;
         }
@@ -356,7 +372,7 @@ fn apply_message(store: &Store, peer: &str, r: &Record) -> Result<bool> {
             let seq = store.stamp_remote(r.ts)?;
             store.conn.execute(
                 "UPDATE messages SET body=?2,sources=?3,draft=?4,sync_ts=?5,sync_seq=?6,sync_from=?7 WHERE id=?1",
-                params![id, body, sources, r.draft, r.ts, seq, peer],
+                params![id, body, sources, if local_command(&r.draft) { "" } else { &r.draft }, r.ts, seq, peer],
             )?;
         }
         None => {
@@ -364,7 +380,7 @@ fn apply_message(store: &Store, peer: &str, r: &Record) -> Result<bool> {
             store.conn.execute(
                 "INSERT INTO messages(chat,role,body,sources,draft,created,uid,sync_ts,sync_seq,sync_from)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                params![chat, r.role, body, sources, r.draft, r.created, r.uid, r.ts, seq, peer],
+                params![chat, r.role, body, sources, if local_command(&r.draft) { "" } else { &r.draft }, r.created, r.uid, r.ts, seq, peer],
             )?;
         }
     }
@@ -422,6 +438,11 @@ fn apply_stack(store: &Store, peer: &str, r: &Record) -> Result<bool> {
         params![r.uid, now, r.ts, seq, peer],
     )?;
     Ok(true)
+}
+
+fn local_command(raw: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(raw).ok().is_some_and(|v|
+        matches!(v["kind"].as_str(),Some("desktop_command" | "desktop_undo")))
 }
 
 #[cfg(test)]

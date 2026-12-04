@@ -1,9 +1,9 @@
 //! Записи обмена и их слияние: что отправить соседу и как принять его записи
 //! (правило «побеждает больший ts», копия при конфликте правок). См. docs/SYNC.md.
 
-use super::chats;
+use super::{assistant, chats};
 use crate::policy;
-use crate::store::{now_ms, random_hex, Note, Store};
+use crate::store::{now_ms, random_hex, read_note, Note, Store, NOTE_COLS};
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,18 @@ pub struct Record {
     pub ai_checked: bool,
     #[serde(default)]
     pub metadata: String,
+    #[serde(default)]
+    pub trashed: Option<i64>,
+    #[serde(default)]
+    pub plan: Option<String>,
+    #[serde(default, rename = "reminderTimes")]
+    pub reminder_times: Option<String>,
+    #[serde(default)]
+    pub important: Option<bool>,
+    #[serde(default, rename = "importantDone")]
+    pub important_done: Option<bool>,
+    #[serde(default, rename = "urgentLead")]
+    pub urgent_lead: Option<i64>,
     // папка
     #[serde(default)]
     pub name: String,
@@ -53,6 +65,8 @@ pub struct Record {
     // чат (`title` и `created` общие с заметкой) и сообщение (`body`, `created` общие)
     #[serde(default)]
     pub checkin: bool,
+    #[serde(default)]
+    pub origin: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
     #[serde(default)]
@@ -79,8 +93,10 @@ impl Record {
             return json!({"kind": self.kind, "uid": self.uid, "ts": self.ts, "deleted": true});
         }
         if self.kind == "chat" {
-            return json!({"kind":"chat","uid":self.uid,"ts":self.ts,"deleted":false,
+            let mut wire = json!({"kind":"chat","uid":self.uid,"ts":self.ts,"deleted":false,
                    "title":self.title,"created":self.created,"checkin":self.checkin,"note":self.note});
+            if let Some(origin) = &self.origin { wire["origin"] = json!(origin); }
+            return wire;
         }
         if self.kind == "message" {
             return json!({"kind":"message","uid":self.uid,"ts":self.ts,"deleted":false,
@@ -90,16 +106,38 @@ impl Record {
         if self.kind == "stack" {
             return json!({"kind":"stack","uid":self.uid,"ts":self.ts,"deleted":false,"members":self.members});
         }
+        if self.kind.starts_with("assistant_") {
+            return json!({"kind":self.kind,"uid":self.uid,"ts":self.ts,"deleted":false,"body":self.body});
+        }
         if self.kind == "folder" {
             json!({"kind":"folder","uid":self.uid,"ts":self.ts,"deleted":false,
                    "name":self.name,"key":self.key,"created":self.created,"auto":self.auto,
                    "incognito":self.incognito})
         } else {
-            json!({"kind":"note","uid":self.uid,"ts":self.ts,"deleted":false,
+            let mut note = json!({"kind":"note","uid":self.uid,"ts":self.ts,"deleted":false,
                    "title":self.title,"body":self.body,"created":self.created,"updated":self.updated,
                    "reminder":self.reminder,"repeat":self.repeat,"lead":self.lead,
                    "images":self.images,"folder":self.folder,"titleAuto":self.title_auto,
-                   "aiChecked":self.ai_checked,"metadata":self.metadata})
+                   "aiChecked":self.ai_checked,"metadata":self.metadata});
+            if let Some(plan) = &self.plan {
+                note["plan"] = json!(plan);
+            }
+            if let Some(times) = &self.reminder_times {
+                note["reminderTimes"] = json!(times);
+            }
+            if let Some(trashed) = self.trashed {
+                note["trashed"] = json!(trashed);
+            }
+            if let Some(important) = self.important {
+                note["important"] = json!(important);
+            }
+            if let Some(done) = self.important_done {
+                note["importantDone"] = json!(done);
+            }
+            if let Some(lead) = self.urgent_lead {
+                note["urgentLead"] = json!(lead);
+            }
+            note
         }
     }
 
@@ -131,7 +169,9 @@ fn folder_uid_of(store: &Store, local_id: i64) -> Result<String> {
 }
 
 fn note_record(store: &Store, n: &Note) -> Result<Record> {
+    let (plan, reminder_times) = store.note_details(n.id)?;
     Ok(Record {
+        plan, reminder_times,
         kind: "note".into(),
         uid: n.uid.clone(),
         ts: n.sync_ts,
@@ -143,11 +183,15 @@ fn note_record(store: &Store, n: &Note) -> Result<Record> {
         reminder: n.reminder,
         repeat: n.repeat,
         lead: n.lead,
+        important: Some(n.important),
+        important_done: Some(n.important_done),
+        urgent_lead: Some(n.urgent_lead),
         images: n.images.clone(),
         folder: folder_uid_of(store, n.folder)?,
         title_auto: n.title_auto,
         ai_checked: n.ai_checked,
         metadata: n.metadata.clone(),
+        trashed: store.conn.query_row("SELECT trashed FROM notes WHERE id=?1", [n.id], |r| r.get(0))?,
         ..Default::default()
     })
 }
@@ -171,31 +215,13 @@ pub fn collect(
     if chats {
         items.extend(chats::collect_items(store, since, snapshot, exclude, limit)?);
     }
+    items.extend(assistant::collect(store, exclude, since, snapshot, limit)?);
     {
-        let mut st = store.conn.prepare(
-            "SELECT id,uid,title,body,created,updated,reminder,repeat_mode,lead_minutes,image,folder,title_auto,ai_checked,metadata,sync_ts,sync_seq
-             FROM notes WHERE sync_seq>?1 AND sync_seq<=?2 AND sync_from<>?3 ORDER BY sync_seq LIMIT ?4",
-        )?;
-        let rows = st.query_map(params![since, snapshot, exclude, limit as i64 + 1], |r| {
-            Ok(Note {
-                id: r.get(0)?,
-                uid: r.get(1)?,
-                title: r.get(2)?,
-                body: r.get(3)?,
-                created: r.get(4)?,
-                updated: r.get(5)?,
-                reminder: r.get(6)?,
-                repeat: r.get(7)?,
-                lead: r.get(8)?,
-                images: policy::image_parse(&r.get::<_, String>(9)?),
-                folder: r.get(10)?,
-                title_auto: r.get::<_, i64>(11)? == 1,
-                ai_checked: r.get::<_, i64>(12)? != 0,
-                metadata: r.get(13)?,
-                sync_ts: r.get(14)?,
-                sync_seq: r.get(15)?,
-            })
-        })?;
+        let mut st = store.conn.prepare(&format!(
+            "SELECT {NOTE_COLS} FROM notes WHERE sync_seq>?1 AND sync_seq<=?2 AND sync_from<>?3
+             ORDER BY sync_seq LIMIT ?4",
+        ))?;
+        let rows = st.query_map(params![since, snapshot, exclude, limit as i64 + 1], read_note)?;
         for n in rows {
             let n = n?;
             items.push((n.sync_seq, note_record(store, &n)?));
@@ -311,6 +337,13 @@ pub fn apply(store: &Store, peer: &str, sent_seq: i64, recs: &[Record]) -> Resul
         }
     }
     chats::apply(store, peer, recs, &mut stats)?;
+    for r in recs.iter().filter(|r| matches!(r.kind.as_str(), "assistant_offer" | "assistant_receipt")) {
+        if assistant::receive(store, peer, r)? {
+            stats.applied += 1;
+        } else {
+            stats.ignored += 1;
+        }
+    }
     tx.commit()?;
     Ok(stats)
 }
@@ -437,7 +470,7 @@ fn apply_note(store: &Store, peer: &str, sent_seq: i64, r: &Record) -> Result<Ou
 
     let mut conflict = false;
     let row_id;
-    match local {
+    match &local {
         Some(n) => {
             if r.ts <= n.sync_ts {
                 return Ok(Outcome::Ignored);
@@ -455,6 +488,7 @@ fn apply_note(store: &Store, peer: &str, sent_seq: i64, r: &Record) -> Result<Ou
                     params![random_hex(16), title, n.body, now, policy::image_join(&n.images), n.folder, meta2.to_string(), s2, ts, seq],
                 )?;
                 let cid = store.conn.last_insert_rowid();
+                store.conn.execute("UPDATE notes SET plan=(SELECT plan FROM notes WHERE id=?1) WHERE id=?2", params![n.id, cid])?;
                 store.fts_put(cid, &title, &n.body, &s2)?;
                 conflict = true;
             }
@@ -474,6 +508,20 @@ fn apply_note(store: &Store, peer: &str, sent_seq: i64, r: &Record) -> Result<Ou
             )?;
             row_id = store.conn.last_insert_rowid();
         }
+    }
+    store.conn.execute(
+        "UPDATE notes SET plan=coalesce(?2,plan),reminder_times=CASE WHEN repeat_mode=5 AND reminder>0 THEN coalesce(?3,reminder_times) ELSE NULL END WHERE id=?1",
+        params![row_id, r.plan, r.reminder_times],
+    )?;
+    if r.important.is_some() || r.important_done.is_some() || r.urgent_lead.is_some() {
+        store.write_importance(row_id, r.important, r.important_done, r.urgent_lead)?;
+    }
+    if let Some(n) = store.note(row_id)? {
+        crate::reminders::on_saved(store, local.as_ref(), &n)?;
+    }
+    if let Some(trashed) = r.trashed {
+        store.conn.execute("UPDATE notes SET trashed=?1 WHERE id=?2", params![trashed, row_id])?;
+        if trashed > 0 { crate::reminders::on_deleted(store, row_id)?; }
     }
     store.fts_put(row_id, &r.title, &r.body, &search)?;
     Ok(if conflict { Outcome::Conflict } else { Outcome::Applied })
@@ -528,7 +576,7 @@ mod tests {
         let a = Store::open_memory().unwrap();
         let b = Store::open_memory().unwrap();
         let folder = a.create_folder("Личное", false).unwrap();
-        a.conn.execute("UPDATE folders SET incognito=1 WHERE id=?1", [folder]).unwrap();
+        a.set_folder_incognito(folder, true).unwrap();
         let mut i = input("Инкогнито", "уникальная-строка");
         i.folder = Some(folder);
         let note = a.save_note(&i).unwrap();
@@ -539,8 +587,58 @@ mod tests {
         assert!(b.notes("уникальная", None).unwrap().iter().any(|n| n.id == received.id));
         assert!(b.candidates("уникальная", 0).unwrap().iter().all(|n| n.id != received.id));
         assert!(b.review_batch(true).unwrap().iter().all(|n| n.id != received.id));
-        push(&b, &a, 0, "B", "A", 0);
-        assert!(!a.ai_allowed(note.id).unwrap());
+        let revision = a.privacy_revision().unwrap();
+        let since = b.current_seq().unwrap();
+        b.set_folder_incognito(received.folder, false).unwrap();
+        push(&b, &a, since, "B", "A", 0);
+        assert!(a.ai_allowed(note.id).unwrap());
+        assert!(a.require_privacy_revision(revision).is_err());
+    }
+
+    #[test]
+    fn trash_deck_round_trip_restore_and_purge() {
+        let a = Store::open_memory().unwrap();
+        let b = Store::open_memory().unwrap();
+        let top = a.save_note(&input("Колода", "Сводка")).unwrap();
+        let member = a.save_note(&input("Исходная", "Текст")).unwrap();
+        a.conn.execute("INSERT INTO note_groups(top) VALUES(?1)", [top.id]).unwrap();
+        a.conn.execute("INSERT INTO note_members(note,top) VALUES(?1,?2)", [member.id, top.id]).unwrap();
+        push(&a, &b, 0, "A", "B", 0);
+        let bt = b.note_by_uid(&top.uid).unwrap().unwrap().id;
+        let bm = b.note_by_uid(&member.uid).unwrap().unwrap().id;
+        let since = a.current_seq().unwrap();
+
+        a.set_trashed(top.id, true, true).unwrap();
+        let trash = a.trashed_notes().unwrap();
+        assert_eq!(trash.len(), 1);
+        assert_eq!(trash[0].3, 2);
+        push(&a, &b, since, "A", "B", 0);
+        let trash_b = b.trashed_notes().unwrap();
+        assert_eq!(trash_b.len(), 1);
+        assert_eq!((trash_b[0].0, trash_b[0].2, trash_b[0].3), (bt, trash[0].2, 2));
+        assert!(b.is_trashed(bm).unwrap());
+        push(&a, &b, since, "A", "B", 0);
+        assert_eq!(b.trashed_notes().unwrap(), trash_b);
+
+        let since_b = b.current_seq().unwrap();
+        b.set_trashed(bt, false, false).unwrap();
+        push(&b, &a, since_b, "B", "A", 0);
+        assert!(a.trashed_notes().unwrap().is_empty());
+        assert_eq!(a.top_of(member.id), top.id);
+
+        let since = a.current_seq().unwrap();
+        a.set_trashed(top.id, true, false).unwrap();
+        push(&a, &b, since, "A", "B", 0);
+        assert_eq!(b.top_of(bm), 0);
+        assert!(!b.is_trashed(bm).unwrap());
+        assert_eq!(b.trashed_notes().unwrap()[0].3, 1);
+        let at = a.trashed_notes().unwrap()[0].2;
+        assert_eq!(a.purge_trash(None, at - 1).unwrap(), 0);
+        assert_eq!(a.purge_trash(None, at).unwrap(), 1);
+        push(&a, &b, since, "A", "B", 0);
+        assert!(b.note(bt).unwrap().is_none());
+        assert!(b.note(bm).unwrap().is_some());
+        assert_eq!(b.purge_trash(Some(bm), i64::MAX).unwrap(), 0);
     }
 
     #[test]

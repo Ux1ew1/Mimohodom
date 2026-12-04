@@ -50,6 +50,7 @@ public final class CommandAnalysisTest {
     check(CommandAnalysis.wants("Напомни завтра в 10:00"), "explicit reminder");
     check(CommandAnalysis.wants("Перенеси заметки в папку Дом"), "explicit folder move");
     check(CommandAnalysis.wants("Создай заметку со списком"), "explicit create");
+    check(CommandAnalysis.wants("Создай важную задачу"), "explicit important task creation");
     check(!CommandAnalysis.wants("Что у меня запланировано?"), "ordinary question is not a command");
     check(!CommandAnalysis.wants("Не напоминай мне об этом"), "negated reminder");
     check(!CommandAnalysis.wants("Расскажи о папках"), "folder discussion is not a move");
@@ -91,6 +92,17 @@ public final class CommandAnalysisTest {
     AgentAction create = one("{\"action\":\"create\",\"title\":\"Покупки\",\"body\":\"Молоко\",\"sources\":[1],\"folder\":\"Дом\",\"metadata\":{\"summary\":\"Список\",\"evil\":\"x\"}}");
     check(create.kind == AgentAction.Kind.CREATE && create.metadata.length() == 1, "create and clean metadata");
     check(create.commandJson().getJSONObject("metadata").getString("summary").equals("Список"), "metadata serialized");
+    AgentAction important = one("""
+        {"action":"create","title":"Сдать заявку","body":"Отправить форму",
+         "important":true,"deadline":"2026-11-23 10:00"}
+        """);
+    check(important.important && important.deadline == TOMORROW, "important task deadline parsed");
+    check(AgentAction.parse(important.commandJson(), scope()).deadline == TOMORROW,
+        "important task deadline survives draft serialization");
+    JSONObject invalid = important.commandJson().put("deadline", NOW);
+    check(AgentAction.parse(invalid, scope()) == null, "past task deadline rejected");
+    invalid.put("deadline", TOMORROW).put("important", false);
+    check(AgentAction.parse(invalid, scope()) == null, "deadline requires the importance flag");
     AgentAction remind = one("{\"action\":\"remind\",\"note\":2,\"times\":[\"2026-11-23 10:00\"],\"lead\":-1,\"repeat\":0}");
     check(remind.times.equals(List.of(TOMORROW)), "local time converted exactly");
     check(remind.commandJson().getJSONArray("times").getLong(0) == TOMORROW, "epoch survives serialization");

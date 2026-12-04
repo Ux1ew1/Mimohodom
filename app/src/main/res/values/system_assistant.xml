@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="system_assistant_title">Системный ассистент</string>
+    <string name="shortcut_assistant">Ассистент</string>
+    <string name="choose_system_assistant">Выберите «Мимоходом» системным ассистентом по умолчанию</string>
+</resources>

@@ -20,6 +20,9 @@ public final class SyncE2ETest {
     long hlc = 1, seq;
     final Map<String, Entry> entries = new LinkedHashMap<>();
     final Map<String, Peer> peers = new LinkedHashMap<>();
+    final Map<String, org.json.JSONObject> memory = new LinkedHashMap<>();
+    org.json.JSONArray memoryToSend = new org.json.JSONArray();
+    long memorySent, memoryGot;
 
     Memory(String device) {
       this.device = device;
@@ -32,6 +35,22 @@ public final class SyncE2ETest {
     @Override public void savePeer(Peer p) { peers.put(p.device, p); }
     @Override public void deletePeer(String d) { peers.remove(d); }
     @Override public void setHosts(String d, List<String> hosts) { peers.get(d).hosts = new ArrayList<>(hosts); }
+    @Override public long memoryGeneration() { return 0; }
+    @Override public long[] memoryProgress(String peer) { return new long[] {memorySent, memoryGot}; }
+    @Override public MemoryBatch collectMemory(long since) {
+      return new MemoryBatch(memoryToSend, since + memoryToSend.length(), false);
+    }
+    @Override public boolean receiveMemory(String peer, long generation, long sent, long received,
+        org.json.JSONArray records) {
+      memorySent = sent;
+      memoryGot = received;
+      memoryToSend = new org.json.JSONArray();
+      for (int i = 0; i < records.length(); i++) {
+        org.json.JSONObject fact = records.optJSONObject(i);
+        memory.put(fact.optString("uid"), fact);
+      }
+      return true;
+    }
 
     @Override
     public void progress(String d, long sent, long got, long when) {
@@ -153,6 +172,19 @@ public final class SyncE2ETest {
         e.seq = ++seq;
         e.from = peerDevice;
         entries.put(r.kind + ":" + r.uid, e);
+        if ("assistant_decision".equals(r.kind)) {
+          org.json.JSONObject decision = new org.json.JSONObject(r.body);
+          Entry offer = entries.get("assistant_offer:" + r.uid);
+          if (offer == null || offer.rec.ts != decision.getLong("version")
+              || !"dismiss".equals(decision.getString("action")))
+            throw new AssertionError("Unexpected decision from desktop");
+          put(SyncRecord.tomb("assistant_offer", r.uid, 0));
+          SyncRecord receipt = new SyncRecord();
+          receipt.kind = "assistant_receipt";
+          receipt.uid = r.uid;
+          receipt.body = new org.json.JSONObject().put("request", r.ts).put("error", "").toString();
+          put(receipt);
+        }
         s.applied++;
       }
       return s;
@@ -190,6 +222,11 @@ public final class SyncE2ETest {
     System.out.println("  ok: " + name);
   }
 
+  private static String sha(String value) throws Exception {
+    return SyncCrypto.hex(java.security.MessageDigest.getInstance("SHA-256")
+        .digest(value.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+  }
+
   private static void refresh(Memory phone, MemFiles files) {
     files.referenced.clear();
     for (SyncRecord r : phone.live(false)) files.referenced.addAll(r.images);
@@ -213,6 +250,9 @@ public final class SyncE2ETest {
 
     // Первый обмен: телефон получает заметки, папку и картинку компьютера.
     SyncClient.Report r1 = client.sync(code.device);
+    String pcFact = sha("итог по отчёту");
+    check(phone.memory.containsKey(pcFact)
+        && phone.memory.get(pcFact).getString("text").equals("итог по отчёту"), "факт памяти с компьютера");
     refresh(phone, files);
     for (int i = 0; i < 1; i++) {
       // картинки скачиваются после слияния: второй проход, как в приложении (missing() вычисляется заново)
@@ -220,6 +260,8 @@ public final class SyncE2ETest {
     }
     check(r1.received == 3, "получено заметок: " + r1.received);
     check(phone.live(true).size() == 1 && phone.live(true).get(0).name.equals("Работа"), "папка «Работа»");
+    SyncRecord pcFolder = phone.live(true).get(0);
+    check(Boolean.TRUE.equals(pcFolder.incognito), "инкогнито папки с компьютера");
     check(phone.live(false).size() == 3, "три заметки на телефоне");
     // Чат, сообщения, ссылки на заметки и стопка пришли с компьютера.
     SyncRecord fixtureReport = null, fixtureTop = null;
@@ -228,6 +270,8 @@ public final class SyncE2ETest {
       if (n.title.equals("Итог")) fixtureTop = n;
     }
     check(phone.live("chat").size() == 1 && phone.live("chat").get(0).title.equals("Про отчёт"), "чат «Про отчёт»");
+    check("note".equals(phone.live("chat").get(0).origin)
+        && fixtureReport.uid.equals(phone.live("chat").get(0).noteUid), "происхождение чата по заметке");
     List<SyncRecord> pcMessages = phone.live("message");
     check(pcMessages.size() == 2, "два сообщения чата: " + pcMessages.size());
     SyncRecord answer = null;
@@ -238,21 +282,49 @@ public final class SyncE2ETest {
         && phone.live("stack").get(0).members.equals(Arrays.asList(fixtureReport.uid)), "стопка «Итог»");
     SyncRecord report = null;
     for (SyncRecord n : phone.live(false)) if (n.title.equals("Отчёт")) report = n;
-    check(report != null && report.reminder == 1_900_000_000_000L && report.repeat == 2 && report.lead == 15, "поля напоминания");
+    check(report != null && report.reminder == 1_900_000_000_000L && report.repeat == 5 && report.lead == 15, "поля напоминания");
+    check(report != null && "[1900000000000,1900003600000]".equals(report.reminderTimes), "список дат с компьютера");
+    check(report != null && report.plan != null && report.plan.contains("Сверить отчёт"), "план с компьютера");
     check(report != null && !report.folder.isEmpty(), "заметка в папке");
+    check("- [x] **квартальный отчёт**".equals(report.body)
+        && report.images.equals(Arrays.asList("chat-img.jpg", "img-one.jpg")), "чекбокс и порядок фото с компьютера");
+    check(Boolean.TRUE.equals(report.important) && Boolean.FALSE.equals(report.importantDone)
+        && Integer.valueOf(180).equals(report.urgentLead), "важность и интервал предупреждения с компьютера");
     SyncClient.Report r1b = client.sync(code.device);
     check(files.files.containsKey("img-one.jpg") && files.files.get("img-one.jpg").length == 9, "картинка скачана: " + r1b.imagesDown);
     check(files.files.containsKey("chat-img.jpg") && files.files.get("chat-img.jpg").length == 6, "картинка из чата скачана");
     check((files.files.get("img-one.jpg")[0] & 0xff) == 0xFF && (files.files.get("img-one.jpg")[1] & 0xff) == 0xD8, "байты картинки совпали");
+    SyncRecord offer = new SyncRecord();
+    offer.kind = "assistant_offer";
+    offer.uid = "p-1";
+    offer.body = new org.json.JSONObject().put("type", "clarify").put("sources",
+        new org.json.JSONArray().put(new org.json.JSONObject().put("uid", fixtureTop.uid)
+            .put("title", fixtureTop.title))).toString();
+    phone.put(offer);
+    client.sync(code.device);
     System.out.println("PHASE1");
     System.out.flush();
     new Scanner(System.in).nextLine(); // ждём, пока компьютер добавит заметку
 
     // Локальные изменения телефона: новая заметка с картинкой, правка, удаление.
     files.files.put("phone-img.jpg", new byte[] {(byte) 0xFF, (byte) 0xD8, 9, 9, (byte) 0xFF, (byte) 0xD9});
-    phone.localNote("С телефона", "Записал на ходу", "phone-img.jpg");
+    String phoneNote = phone.localNote("С телефона", "Записал на ходу", "phone-img.jpg");
+    SyncRecord source = phone.entries.get("note:" + phoneNote).rec;
+    source.plan = "{\"v\":1,\"nodes\":[{\"id\":\"a\",\"k\":\"step\",\"t\":\"Билеты\"}]}";
+    source.repeat = 5;
+    source.reminder = 1_900_000_000_000L;
+    source.reminderTimes = "[1900000000000,1900003600000]";
+    source.important = true;
+    source.importantDone = true;
+    source.urgentLead = 720;
+    phone.memoryToSend.put(new org.json.JSONObject().put("uid", sha("записал на ходу"))
+        .put("category", "rule").put("kind", "note").put("source", phoneNote)
+        .put("version", sha(source.updated + "\n" + source.title + "\n" + source.body))
+        .put("text", source.body).put("stamp", 10).put("deleted", false));
     phone.localEdit("Покупки", "не нужен");
-    phone.localEdit("Купить молоко и хлеб", "Купить молоко, хлеб и сыр");
+    phone.localEdit("Купить молоко и хлеб", "- [X] ***Купить молоко, хлеб и сыр***");
+    phone.entries.get("note:" + phone.liveNoteUid("Купить молоко и хлеб")).rec.images
+        .addAll(Arrays.asList("img-one.jpg", "chat-img.jpg"));
     // Чат телефона со ссылкой на заметку, картинкой и стопкой; стопка компьютера разбирается.
     files.files.put("phone-chat.jpg", new byte[] {(byte) 0xFF, (byte) 0xD8, 5, (byte) 0xFF, (byte) 0xD9});
     String chatUid = phone.localChat("С телефона");
@@ -261,17 +333,33 @@ public final class SyncE2ETest {
     phone.localMessage(chatUid, "assistant", "Вот [[note:" + linked + "]]\n[[img:phone-chat.jpg]]", linked);
     phone.localStack("С телефона", "Купить молоко и хлеб");
     phone.localDelete("Отчёт");
+    pcFolder.incognito = false;
+    phone.put(pcFolder);
     SyncClient.Report r2 = client.sync(code.device);
+    check(phone.live("assistant_decision").size() == 1, "решение компьютера получено");
+    check(phone.peer(code.device).sentSeq >= phone.entries.get("assistant_receipt:p-1").seq,
+        "подтверждение отправлено в том же обмене");
     refresh(phone, files);
     check(r2.received == 1, "получена добавленная на компьютере заметка: " + r2.received);
     check(r2.sent == 3 || r2.sent >= 3, "отправлено изменений: " + r2.sent);
-    boolean hasPcNote = false;
-    for (SyncRecord n : phone.live(false)) if (n.title.equals("Новая с ПК")) hasPcNote = true;
-    check(hasPcNote, "заметка с компьютера пришла");
+    String pcNoteUid = phone.liveNoteUid("Новая с ПК");
+    check(!pcNoteUid.isEmpty(), "заметка с компьютера пришла");
+    SyncRecord pcNote = phone.entries.get("note:" + pcNoteUid).rec;
+    check(pcNote.trashed != null && pcNote.trashed > 0, "дата корзины с компьютера");
+    long trashedAt = pcNote.trashed;
     System.out.println("PHASE2 sent=" + r2.sent + " received=" + r2.received);
+    phone.memoryToSend.put(new org.json.JSONObject().put("uid", pcFact).put("stamp", 11)
+        .put("category", "").put("kind", "").put("source", "").put("version", "")
+        .put("text", "").put("deleted", true));
     // Повторный обмен без изменений ничего не передаёт.
     SyncClient.Report r3 = client.sync(code.device);
+    check(phone.memory.get(pcFact).optBoolean("deleted"), "отметка удаления памяти подтверждена");
     check(r3.sent == 0 && r3.received == 0, "повтор без изменений: sent=" + r3.sent + " received=" + r3.received);
+    check(Long.valueOf(trashedAt).equals(phone.entries.get("note:" + pcNoteUid).rec.trashed),
+        "дата корзины сохранена при повторном обмене");
+    pcNote.trashed = 0L;
+    phone.put(pcNote);
+    check(client.sync(code.device).sent == 1, "восстановление отправлено компьютеру");
     // Сопряжение с неверным секретом отвергается.
     Memory stranger = new Memory(SyncCrypto.randomHex(16));
     SyncStore.Peer bad = new SyncStore.Peer();

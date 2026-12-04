@@ -14,6 +14,18 @@ public final class ChatRunner {
     void changed();
   }
 
+  interface Completion {
+    void completed(Delivery delivery);
+  }
+
+  static final class Delivery {
+    final long startedAt = SystemClock.uptimeMillis();
+    volatile boolean processing;
+    volatile boolean finished;
+    long replyId;
+    String failure = "";
+  }
+
   private static final ExecutorService worker = Executors.newSingleThreadExecutor();
   private static WeakReference<Listener> listener = new WeakReference<>(null);
   public static volatile long running = 0, errorChat = 0, usageChat = 0;
@@ -58,7 +70,7 @@ public final class ChatRunner {
    * чате: в каждый следующий запрос уходят последние картинки чата, так что присылать их заново
    * не нужно. {@code imageModel} — модель для запросов с картинками; пусто — обычная модель.
    */
-  public static synchronized void send(
+  static synchronized Delivery send(
       Context context,
       long chat,
       String key,
@@ -67,7 +79,20 @@ public final class ChatRunner {
       int maxTokens,
       String image,
       String imageModel) {
-    if (running != 0) return;
+    return send(context, chat, key, model, query, maxTokens, image, imageModel, 0, null);
+  }
+
+  static Delivery sendSaved(Context context, SystemAssistantRequest.Turn turn, String key,
+      String model, int maxTokens, String imageModel, Completion completion) {
+    return send(context, turn.chat(), key, model, turn.text(), maxTokens, turn.image(), imageModel,
+        turn.message(), completion);
+  }
+
+  private static synchronized Delivery send(Context context, long chat, String key, String model,
+      String query, int maxTokens, String image, String imageModel, long savedMessage,
+      Completion completion) {
+    if (running != 0) return null;
+    Delivery delivery = new Delivery();
     running = chat;
     error = "";
     errorChat = 0;
@@ -76,14 +101,25 @@ public final class ChatRunner {
     boolean local = LocalLlm.enabled(context);
     worker.execute(
         () -> {
+          long replyId = 0;
           try (Store store = new Store(app, local)) {
             // Чат начат помощником (вопрос «как дела»): помнит факты из ответов.
-            boolean checkin = ChatOrigin.AGENT.equals(store.chatOrigin(chat));
+            String origin = store.chatOrigin(chat);
+            boolean checkin = ChatOrigin.AGENT.equals(origin);
             JSONArray history = store.messages(chat);
+            boolean assistantScreenshot = SystemAssistantRequest.hasScreenshot(history);
             String stored = ChatImages.attach(query, ImageList.parse(image));
             String currentContent = stored;
             boolean fresh = !image.isEmpty();
-            if (history.length() > 0) {
+            long messageId;
+            if (savedMessage > 0) {
+              JSONObject last = history.optJSONObject(history.length() - 1);
+              if (!SystemAssistantRequest.isRequest(last) || last.optLong("id") != savedMessage)
+                throw new java.io.IOException("Диалог изменился. Откройте его в истории чатов.");
+              currentContent = last.getString("content");
+              messageId = savedMessage;
+              history.remove(history.length() - 1);
+            } else if (history.length() > 0) {
               JSONObject last = history.getJSONObject(history.length() - 1);
               String lastBody = last.getString("content");
               // Повтор после ошибки: то же сообщение уже записано, второй раз не добавляем.
@@ -91,14 +127,18 @@ public final class ChatRunner {
                   && (lastBody.equals(stored)
                       || (!fresh && ChatImages.split(lastBody).text.equals(query)))) {
                 currentContent = lastBody;
+                messageId = last.getLong("id");
                 history.remove(history.length() - 1);
-              } else store.message(chat, "user", stored, new JSONArray());
-            } else store.message(chat, "user", stored, new JSONArray());
+              } else messageId = store.message(chat, "user", stored, new JSONArray());
+            } else messageId = store.message(chat, "user", stored, new JSONArray());
             var settings = app.getSharedPreferences("settings", 0);
             // Картинки теперь принадлежат чату (записаны в сообщении), черновик вложения не нужен.
             if (fresh && image.equals(settings.getString("chatImage." + chat, "")))
               settings.edit().remove("chatImage." + chat).apply();
+            delivery.processing = true;
             changed();
+            if (assistantScreenshot && local)
+              throw new java.io.IOException("Для работы со скриншотом выберите Polza.AI в настройках.");
             long planNote = store.chatNote(chat);
             if (planNote > 0 && !store.aiAllowed(planNote))
               throw new java.io.IOException("Заметка недоступна для обсуждения с ИИ.");
@@ -107,8 +147,11 @@ public final class ChatRunner {
                 && !store.aiAllowed(reminderSource))
               throw new java.io.IOException("Заметка недоступна для ИИ.");
             history = store.aiHistory(history);
-            if (planNote > 0 && local) {
-              planReply(store, chat, planNote, key, model, query, history);
+            if (ChatOrigin.PLAN.equals(origin) && planNote <= 0)
+              throw new java.io.IOException("Заметка этого чата недоступна.");
+            if (planNote > 0 && (local || ChatOrigin.PLAN.equals(origin))) {
+              replyId = planReply(store, chat, planNote, model, query, history,
+                  local ? PlanChat.MAX_TOKENS : maxTokens, payload -> store.complete(key, payload));
               return;
             }
             List<String> contents = new ArrayList<>();
@@ -118,11 +161,14 @@ public final class ChatRunner {
             List<String> chatImages = ChatImages.all(contents);
             List<String> current = ChatImages.split(currentContent).images;
             boolean noteFlow =
-                !current.isEmpty() && (query.equals(NOTE_QUERY) || Polza.wantsNote(query));
+                !assistantScreenshot && !current.isEmpty()
+                    && (query.equals(NOTE_QUERY) || Polza.wantsNote(query));
             String visionModel = imageModel.trim().isEmpty() ? model : imageModel.trim();
             Polza.Answer answer;
+            AgentMemory.Session memory = null;
             long created = 0;
-            boolean batchRequest = !checkin && chatImages.isEmpty() && query.startsWith(ReminderBatch.REQUEST);
+            boolean batchRequest = !assistantScreenshot && !checkin && chatImages.isEmpty()
+                && query.startsWith(ReminderBatch.REQUEST);
             ReminderBatch.Result schedule = batchRequest
                 ? ReminderBatch.requestSchedule(query, java.time.ZoneId.systemDefault(), System.currentTimeMillis())
                 : null;
@@ -143,7 +189,7 @@ public final class ChatRunner {
                         + (result.reminder > 0 ? ". В ней доступно предложение напоминания." : ".");
                 answer.sources =
                     new JSONArray().put(new JSONObject().put("id", id).put("title", result.title));
-                store.message(chat, "assistant", answer.text, answer.sources);
+                replyId = store.message(chat, "assistant", answer.text, answer.sources);
                 store.getWritableDatabase().setTransactionSuccessful();
               } finally {
                 store.getWritableDatabase().endTransaction();
@@ -155,13 +201,15 @@ public final class ChatRunner {
               answer.reminders = ReminderBatch.toJson(schedule);
               answer.sources = new JSONArray();
               answer.usage = "Даты распознаны на устройстве";
-            } else if (!batchRequest && !checkin && chatImages.isEmpty() && CommandAnalysis.wantsDuplicates(query)) {
+            } else if (!assistantScreenshot && !batchRequest && !checkin
+                && chatImages.isEmpty() && CommandAnalysis.wantsDuplicates(query)) {
               // Дубли ищем на устройстве: ни модель, ни облако, ни удаление записей.
               answer = duplicatesReply(store, query, System.currentTimeMillis());
-            } else if (!batchRequest && !local && current.isEmpty()
+            } else if (!assistantScreenshot && !batchRequest && !local && current.isEmpty()
                 && (chatImages.isEmpty() || planNote > 0)) {
-              answer = agentReply(store, model, query, history, planNote, maxTokens,
-                  payload -> store.complete(key, payload));
+              if (chatImages.isEmpty()) memory = new AgentMemory(store).new Session(messageId, query);
+              answer = agentReply(store, model, query, history, planNote, maxTokens, checkin,
+                  payload -> store.complete(key, payload), memory);
             } else {
               // Диалог, начатый помощником: он продолжает расспрашивать по ситуации.
               String guidance = checkin ? CheckIn.followUp(local) : "";
@@ -176,6 +224,8 @@ public final class ChatRunner {
                           ImageFiles.sizes(app, chatImages),
                           ChatImages.MAX_IN_REQUEST,
                           ChatImages.MAX_REQUEST_BYTES);
+              if (assistantScreenshot && picked.isEmpty())
+                throw new java.io.IOException("Снимок недоступен. Откройте чат на устройстве со снимком.");
               JSONArray parts = new JSONArray();
               for (String name : picked) {
                 parts.put(
@@ -194,6 +244,7 @@ public final class ChatRunner {
                 guidance =
                     (guidance.isEmpty() ? "" : guidance + "\n")
                         + ChatImages.guidance(picked.size(), chatImages.size());
+              if (assistantScreenshot) guidance += "\n" + SystemAssistantRequest.SCREEN_GUIDANCE;
               java.util.Set<String> visible = new java.util.HashSet<>(picked);
               JSONArray clean = new JSONArray();
               for (int i = 0; i < history.length(); i++) {
@@ -238,6 +289,7 @@ public final class ChatRunner {
               String memoBody = "", memoTitle = "", memoRef = "";
               store.getWritableDatabase().beginTransaction();
               try {
+                if (memory != null) memory.addProvenance(store, answer.sources);
                 for (int i = 0; i < answer.metadataUpdates.length(); i++) {
                   JSONObject update = answer.metadataUpdates.getJSONObject(i);
                   store.applyMetadata(
@@ -246,6 +298,7 @@ public final class ChatRunner {
                       update.getJSONObject("metadata"));
                 }
                 if (answer.draft != null
+                    && !assistantScreenshot
                     && !batchRequest
                     && (local || !chatImages.isEmpty() && planNote == 0)
                     && !CommandDraft.isDraft(answer.draft)
@@ -301,13 +354,14 @@ public final class ChatRunner {
                     sourcePrefs.edit().remove("reminderSource").apply();
                   }
                 }
-                store.message(
+                replyId = store.message(
                     chat,
                     "assistant",
                     checkin ? ChatMemo.attach(answer.text, answer.facts) : answer.text,
                     answer.sources,
                     // Предложение создать напоминания по датам хранится там же, где черновик.
                     answer.reminders != null ? answer.reminders : answer.draft);
+                if (memory != null) memory.save();
                 if (memoNote > 0) {
                   List<String> bodies = new ArrayList<>();
                   for (int i = 0; i < history.length(); i++)
@@ -349,21 +403,106 @@ public final class ChatRunner {
                         + " поддержкой изображений, если прикреплена картинка.";
             errorChat = chat;
           } finally {
+            delivery.replyId = errorChat == chat ? 0 : replyId;
+            delivery.failure = errorChat == chat && error != null ? error : "";
+            delivery.finished = true;
             running = 0;
             changed();
+            if (completion != null)
+              new Handler(Looper.getMainLooper()).post(() -> completion.completed(delivery));
           }
         });
+    return delivery;
   }
 
   interface AgentCompletion {
     JSONObject send(JSONObject payload) throws Exception;
   }
 
+  private static final String REMINDER_TARGET_QUESTION =
+      "О какой заметке напомнить? Напишите её точное название.";
+  private static final java.util.regex.Pattern REMIND_REQUEST = java.util.regex.Pattern.compile(
+      "(?iu)(?<![\\p{L}\\p{N}])(?:напомни(?:те)?|"
+          + "(?:поставь(?:те)?|добавь(?:те)?|создай(?:те)?)\\s+напоминание)(?![\\p{L}\\p{N}])");
+  private static final java.util.regex.Pattern BARE_REMINDER = java.util.regex.Pattern.compile(
+      "(?iu)^напомни(?:те)?(?:\\s+мне)?(?:\\s+об этом)?"
+          + "(?:\\s+(?:через (?:[0-9]+ )?(?:минут[уы]?|час(?:а|ов)?|день|дня|дней)|"
+          + "(?:сегодня|завтра|послезавтра)(?: в [0-9:]+)?|в [0-9:]+))?[.!?]*$");
+
+  private static boolean requestsReminder(String text) {
+    String normalized = Retrieval.normalize(text);
+    return !normalized.contains("не напомни") && REMIND_REQUEST.matcher(normalized).find();
+  }
+
+  private static String reminderRequest(String query, JSONArray history) {
+    if (requestsReminder(query)) return query;
+    String normalized = Retrieval.normalize(query).trim();
+    if (normalized.startsWith("отмена") || normalized.startsWith("не надо")
+        || normalized.contains("не напомни")) return "";
+    JSONObject last = history.optJSONObject(history.length() - 1);
+    if (last == null || !"assistant".equals(last.optString("role"))
+        || !REMINDER_TARGET_QUESTION.equals(ChatMemo.split(last.optString("content")).text)) return "";
+    for (int i = history.length() - 1; i >= Math.max(0, history.length() - 10); i--) {
+      JSONObject turn = history.optJSONObject(i);
+      if (turn == null) break;
+      String text = ChatMemo.split(turn.optString("content")).text;
+      if ("assistant".equals(turn.optString("role")) && !REMINDER_TARGET_QUESTION.equals(text)) break;
+      if ("user".equals(turn.optString("role")) && requestsReminder(text)) return text;
+    }
+    return "";
+  }
+
+  private static Note reminderTarget(Store store, long linked, String query) {
+    if (BARE_REMINDER.matcher(query.trim()).matches())
+      return linked > 0 && store.aiAllowed(linked) ? store.note(linked) : null;
+    String text = Retrieval.normalize(query).trim();
+    boolean containsCommand = requestsReminder(query);
+    Note match = null;
+    for (Note note : store.aiNotes()) {
+      String title = Retrieval.normalize(note.title).trim();
+      if (title.isEmpty()) continue;
+      boolean exact = text.equals(title) || text.equals("«" + title + "»")
+          || text.equals("\"" + title + "\"");
+      if (!exact && (!containsCommand || title.length() < 4 || !java.util.regex.Pattern.compile(
+          "(?<![\\p{L}\\p{N}])" + java.util.regex.Pattern.quote(title)
+              + "(?![\\p{L}\\p{N}])").matcher(text).find())) continue;
+      if (match != null) return null;
+      match = note;
+    }
+    return match;
+  }
+
+  private static Polza.Answer askReminderTarget() {
+    Polza.Answer answer = new Polza.Answer();
+    answer.text = REMINDER_TARGET_QUESTION;
+    answer.sources = new JSONArray();
+    return answer;
+  }
+
   static Polza.Answer agentReply(Store store, String model, String query, JSONArray history,
       long linked, int maxTokens, AgentCompletion completion) throws Exception {
+    return agentReply(store, model, query, history, linked, maxTokens, completion, null);
+  }
+
+  static Polza.Answer agentReply(Store store, String model, String query, JSONArray history,
+      long linked, int maxTokens, AgentCompletion completion, AgentMemory.Session memory) throws Exception {
+    return agentReply(store, model, query, history, linked, maxTokens, false, completion, memory);
+  }
+
+  static Polza.Answer agentReply(Store store, String model, String query, JSONArray history,
+      long linked, int maxTokens, boolean checkin, AgentCompletion completion) throws Exception {
+    return agentReply(store, model, query, history, linked, maxTokens, checkin, completion, null);
+  }
+
+  static Polza.Answer agentReply(Store store, String model, String query, JSONArray history,
+      long linked, int maxTokens, boolean checkin, AgentCompletion completion,
+      AgentMemory.Session memory) throws Exception {
     long now = System.currentTimeMillis();
     java.time.ZoneId zone = java.time.ZoneId.systemDefault();
     if (CommandAnalysis.wantsDuplicates(query)) return duplicatesReply(store, query, now);
+    String reminder = checkin ? reminderRequest(query, history) : "";
+    Note targetNote = reminder.isEmpty() ? null : reminderTarget(store, linked, query);
+    if (!reminder.isEmpty() && targetNote == null) return askReminderTarget();
     StringBuilder topic = new StringBuilder();
     for (int i = Math.max(0, history.length() - 10); i < history.length(); i++) {
       JSONObject turn = history.getJSONObject(i);
@@ -372,21 +511,21 @@ public final class ChatRunner {
     }
     topic.append(query);
     List<Long> requested = CollectionDraft.requestedSources(query);
-    List<Note> candidates = store.candidates(topic.toString());
-    List<Note> ranked = Retrieval.select(candidates, topic.toString(), now, 24);
+    List<Note> candidates = targetNote == null ? store.candidates(topic.toString()) : List.of(targetNote);
+    List<Note> ranked = targetNote == null ? Retrieval.select(candidates, topic.toString(), now, 24) : candidates;
     List<Note> selected = new ArrayList<>();
     java.util.Set<Long> picked = new java.util.HashSet<>();
-    if (requested.isEmpty() && linked > 0 && store.aiAllowed(linked)) {
+    if (targetNote == null && requested.isEmpty() && linked > 0 && store.aiAllowed(linked)) {
       selected.add(store.note(linked));
       picked.add(linked);
     }
-    if (requested.isEmpty() && CommandAnalysis.clearsCompleted(query)) {
+    if (targetNote == null && requested.isEmpty() && CommandAnalysis.clearsCompleted(query)) {
       // Выполненные дела не должны потеряться из-за текстового рейтинга или старого срока.
       for (Note note : store.aiNotes())
         if (selected.size() < 24 && (note.reminder > 0 || !note.reminderTimes.isEmpty())
             && PlanTree.parse(store.plan(note.id)).completed() && picked.add(note.id)) selected.add(note);
     }
-    if (requested.isEmpty()) {
+    if (targetNote != null || requested.isEmpty()) {
       for (Note note : ranked) if (selected.size() < 24 && picked.add(note.id)) selected.add(note);
     } else {
       for (long id : requested) {
@@ -398,7 +537,7 @@ public final class ChatRunner {
     // Include the existing summary so the model can extend it using the original wording.
     for (Note note : new ArrayList<>(selected)) {
       long top = groups.top(note.id);
-      if (selected.size() < 24 && top > 0 && store.aiAllowed(top) && picked.add(top))
+      if (targetNote == null && selected.size() < 24 && top > 0 && store.aiAllowed(top) && picked.add(top))
         selected.add(store.note(top));
     }
     List<CommandAnalysis.FolderInfo> folders = new ArrayList<>();
@@ -417,7 +556,7 @@ public final class ChatRunner {
     JSONObject payload =
         CommandAnalysis.payload(model, query, selected, folders, now, zone, completed);
     JSONObject data = AgentChatPrompt.context(payload);
-    data.put("linked_note", linked);
+    data.put("linked_note", targetNote == null ? linked : targetNote.id);
     JSONArray rows = data.getJSONArray("notes");
     for (int i = 0; i < rows.length(); i++) {
       JSONObject row = rows.getJSONObject(i);
@@ -430,7 +569,9 @@ public final class ChatRunner {
         if (!answers.isEmpty()) row.put("answers", new JSONArray(answers));
       }
     }
-    if (!requested.isEmpty()) data.put("selected_sources", new JSONArray(requested));
+    if (targetNote == null && !requested.isEmpty()) data.put("selected_sources", new JSONArray(requested));
+    if (memory != null && memory.active())
+      data.put("agent_memory", memory.prepare(topic.toString(), rows));
     JSONArray turns = new JSONArray();
     for (int i = Math.max(0, history.length() - 10); i < history.length(); i++) {
       JSONObject turn = history.getJSONObject(i);
@@ -440,7 +581,10 @@ public final class ChatRunner {
       turns.put(new JSONObject().put("role", role)
           .put("content", Retrieval.excerpt(text, "", 1800)));
     }
-    AgentChatPrompt.payload(payload, query, turns, data, maxTokens);
+    String prompt = targetNote == null ? query : reminder
+        + "\nЦелевая заметка явно определена, ID " + targetNote.id
+        + ". Верни только действие remind для этой заметки и нужного времени.";
+    AgentChatPrompt.payload(payload, prompt, turns, data, maxTokens);
     JSONObject response = completion.send(payload);
     CommandAnalysis.Reply reply;
     String raw;
@@ -461,6 +605,27 @@ public final class ChatRunner {
           e);
     }
     JSONObject structured = reply.structured;
+    if (memory != null && !truncated) memory.proposals(structured.optJSONArray("memory"));
+    if (checkin && targetNote == null
+        && reply.actions.stream().anyMatch(action -> action.kind == AgentAction.Kind.REMIND))
+      return askReminderTarget();
+    if (targetNote != null) {
+      if (!store.aiAllowed(targetNote.id))
+        throw new java.io.IOException("Доступ к заметке изменился. Повторите запрос.");
+      List<AgentAction> reminders = new ArrayList<>();
+      for (AgentAction action : reply.actions)
+        if (action.kind == AgentAction.Kind.REMIND && action.note == targetNote.id) reminders.add(action);
+      Polza.Answer result = new Polza.Answer();
+      result.sources = new JSONArray();
+      result.usage = agentUsage(model, response);
+      CommandDraft draft = CommandDraft.create(reminder, reminders, selected, folders, now, zone, reply.rejected);
+      if (!truncated && !draft.actions.isEmpty()) {
+        result.text = "Проверьте время напоминания и нажмите «Применить».";
+        result.draft = draft.toJson();
+      } else result.text = "Не удалось подготовить напоминание для заметки «" + targetNote.title
+          + "». Уточните время.";
+      return result;
+    }
     Polza.Answer answer = new Polza.Answer();
     answer.sources = new JSONArray();
     java.util.Set<Long> provenance = new java.util.HashSet<>();
@@ -531,14 +696,18 @@ public final class ChatRunner {
     }
     if (truncated)
       answer.text += "\n\nОтвет сокращён по лимиту. Можно увеличить длину ответа в настройках.";
+    answer.usage = agentUsage(model, response);
+    return answer;
+  }
+
+  private static String agentUsage(String model, JSONObject response) {
     StringBuilder used = new StringBuilder(model);
     JSONObject tokens = response.optJSONObject("usage");
     if (tokens != null && tokens.has("total_tokens"))
       used.append(" · ").append(tokens.optInt("total_tokens")).append(" токенов");
     if (tokens != null && tokens.has("cost_rub"))
       used.append(" · ").append(tokens.optString("cost_rub")).append(" ₽");
-    answer.usage = used.toString();
-    return answer;
+    return used.toString();
   }
 
   private static Polza.Answer duplicatesReply(Store store, String query, long now) throws JSONException {
@@ -574,8 +743,9 @@ public final class ChatRunner {
    * план, задаёт вопрос с вариантами или присылает план. План не записывается сам — он ложится в
    * черновик сообщения, сохраняет его пользователь кнопкой.
    */
-  private static void planReply(
-      Store store, long chat, long noteId, String key, String model, String query, JSONArray history)
+  static long planReply(
+      Store store, long chat, long noteId, String model, String query, JSONArray history,
+      int maxTokens, AgentCompletion completion)
       throws Exception {
     Note note = store.note(noteId);
     if (note == null) throw new java.io.IOException("Заметка этого чата удалена.");
@@ -600,7 +770,8 @@ public final class ChatRunner {
             query,
             System.currentTimeMillis(),
             zone);
-    JSONObject response = store.complete(key, payload);
+    JSONObject response =
+        completion.send(ManagerAnalysis.limit(payload, maxTokens));
     JSONObject choice = response.getJSONArray("choices").getJSONObject(0);
     String text = choice.getJSONObject("message").optString("content", "");
     if (text.trim().isEmpty())
@@ -619,8 +790,10 @@ public final class ChatRunner {
       }
       if (reply.edit != null) draft.put("edit", reply.edit.toJson());
     }
-    if (!store.chatExists(chat)) return;
-    store.message(chat, "assistant", PlanChat.store(reply), new JSONArray(), draft);
+    if (!store.chatExists(chat)) return 0;
+    if (!store.aiAllowed(noteId))
+      throw new java.io.IOException("Заметка недоступна для обсуждения с ИИ.");
+    long replyId = store.message(chat, "assistant", PlanChat.store(reply), new JSONArray(), draft);
     StringBuilder used = new StringBuilder(store.localMode() ? "Локальная модель" : "Чат по заметке");
     JSONObject tokens = response.optJSONObject("usage");
     if (tokens != null && tokens.has("total_tokens"))
@@ -629,5 +802,6 @@ public final class ChatRunner {
       used.append(" · ").append(tokens.optString("cost_rub")).append(" ₽");
     usage = used.toString();
     usageChat = chat;
+    return replyId;
   }
 }

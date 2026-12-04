@@ -35,7 +35,9 @@ lines(pc, 'pc', l => {
   lines(phone, 'phone', l => { javaOut.push(l); feed(l); });
   phone.on('exit', code => { javaDone = true; feed('__EXIT__' + code); });
   await waitFor(l => l === 'PHASE1');
-  pc.stdin.write('ADD Новая с ПК|тело с компьютера\n');
+  pc.stdin.write('DECIDE\n');
+  await waitFor(l => l === 'DECIDED');
+  pc.stdin.write('ADD_TRASH Новая с ПК|тело с компьютера\n');
   await waitFor(l => l === 'ADDED');
   phone.stdin.write('GO\n');
   const exit = await waitFor(l => l.startsWith('__EXIT__'));
@@ -47,8 +49,11 @@ lines(pc, 'pc', l => {
   const need = (ok, msg) => { if (!ok) throw Error(msg); console.log('  ok (pc): ' + msg); };
   need(!titles.includes('Отчёт'), 'удаление с телефона дошло до компьютера');
   need(titles.includes('С телефона'), 'новая заметка телефона на компьютере');
-  need(dump.notes.find(n => n.title === 'Купить молоко и хлеб').body === 'Купить молоко, хлеб и сыр', 'правка телефона применена');
-  need(titles.includes('Новая с ПК'), 'заметка компьютера цела');
+  const edited = dump.notes.find(n => n.title === 'Купить молоко и хлеб');
+  need(edited.body === '- [X] ***Купить молоко, хлеб и сыр***'
+    && edited.images.join(',') === 'img-one.jpg,chat-img.jpg', 'чекбокс и порядок фото с Android');
+  need(titles.includes('Новая с ПК'), 'заметка компьютера восстановлена с Android');
+  need(dump.folders.find(f => f.name === 'Работа')?.incognito === false, 'Android выключил инкогнито папки');
   need(dump.files.includes('phone-img.jpg'), 'картинка телефона загружена на компьютер');
   const phoneChat = dump.chats.find(c => c.title === 'С телефона');
   need(phoneChat && phoneChat.messages.length === 2, 'чат телефона дошёл до компьютера');
@@ -58,9 +63,15 @@ lines(pc, 'pc', l => {
   need(phoneAnswer.sources.length === 1 && phoneAnswer.sources[0].id === milk.id, 'источник переведён в номер компьютера');
   need(dump.files.includes('phone-chat.jpg'), 'картинка чата телефона загружена на компьютер');
   need(dump.chats.some(c => c.title === 'Про отчёт'), 'чат компьютера цел');
+  need(dump.memory.length === 1 && dump.memory[0].text === 'Записал на ходу',
+    'память телефона получена, забытый факт компьютера удалён');
   const phoneTop = dump.notes.find(n => n.title === 'С телефона');
+  need(JSON.parse(phoneTop.plan).nodes[0].t === 'Билеты', 'план заметки передан с Android');
+  need(phoneTop.repeat === 5 && JSON.parse(phoneTop.reminderTimes).length === 2, 'серия дат передана с Android');
+  need(phoneTop.important && phoneTop.importantDone && phoneTop.urgentLead === 720, 'состояние важной задачи передано с Android');
   need(dump.stacks.length === 1 && dump.stacks[0].top === phoneTop.uid && dump.stacks[0].members.length === 1 && dump.stacks[0].members[0] === milk.uid, 'стопка телефона заменила стопку компьютера');
   need(dump.notes.find(n => n.title === 'С телефона').images[0] === 'phone-img.jpg', 'ссылка на картинку');
+  need(dump.phoneOffers.length === 0, 'телефон закрыл предложение и подтвердил решение в том же обмене');
   pc.stdin.write('QUIT\n');
   console.log('E2E driver OK');
 })().catch(e => fail(e.message));

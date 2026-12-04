@@ -1,6 +1,6 @@
 [package]
 name = "mimohodom"
-version = "0.10.5-7"
+version = "0.11.11-9"
 edition = "2021"
 description = "Мимоходом для Windows и macOS"
 
@@ -15,3 +15,4 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-dialog = "2"
 serde_json = "1"
+tauri-plugin-updater = "2"

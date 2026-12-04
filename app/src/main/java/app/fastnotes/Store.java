@@ -23,7 +23,7 @@ public final class Store extends SQLiteOpenHelper implements Polza.Memory {
   }
 
   private Store(Context context, String name, boolean local) {
-    super(context, name, null, 22);
+    super(context, name, null, 26);
     appContext = context.getApplicationContext();
     this.local = local;
     setWriteAheadLoggingEnabled(true);
@@ -89,6 +89,10 @@ public final class Store extends SQLiteOpenHelper implements Polza.Memory {
     addSuggestionTimes(db);
     addAttention(db);
     addIncognito(db);
+    addImportantTasks(db);
+    addImportantSync(db);
+    AgentMemory.create(db);
+    AssistantSync.create(db);
   }
 
   @Override
@@ -132,6 +136,37 @@ public final class Store extends SQLiteOpenHelper implements Polza.Memory {
       db.execSQL("UPDATE sync_meta SET seq=max(seq,(SELECT coalesce(max(sync_seq),0) FROM chats)),"
           + " hlc=max(hlc,(SELECT coalesce(max(sync_ts),0) FROM chats)) WHERE id=1");
     }
+    if (oldV < 23) addImportantTasks(db);
+    if (oldV < 24) AgentMemory.create(db);
+    if (oldV < 25) AssistantSync.create(db);
+    if (oldV < 26) {
+      addImportantSync(db);
+      db.execSQL("UPDATE notes SET sync_seq=(SELECT seq FROM sync_meta WHERE id=1)+id,"
+          + " sync_ts=(SELECT hlc FROM sync_meta WHERE id=1)+id,sync_from=''"
+          + " WHERE important=1 OR urgent_lead<>-1");
+      db.execSQL("UPDATE sync_meta SET seq=max(seq,(SELECT coalesce(max(sync_seq),0) FROM notes)),"
+          + " hlc=max(hlc,(SELECT coalesce(max(sync_ts),0) FROM notes)) WHERE id=1");
+    }
+  }
+
+  private void addImportantSync(SQLiteDatabase db) {
+    db.execSQL(
+        "CREATE TRIGGER IF NOT EXISTS notes_sync_important AFTER UPDATE OF important,important_done,urgent_lead"
+            + " ON notes WHEN new.sync_seq=old.sync_seq AND (new.important<>old.important OR"
+            + " new.important_done<>old.important_done OR new.urgent_lead<>old.urgent_lead) BEGIN "
+            + "UPDATE sync_meta SET seq=seq+1,hlc=max(hlc+1,CAST((julianday('now')-2440587.5)*86400000"
+            + " AS INTEGER)) WHERE id=1;"
+            + "UPDATE notes SET uid=CASE WHEN new.uid='' THEN lower(hex(randomblob(16))) ELSE new.uid END,"
+            + " sync_ts=(SELECT hlc FROM sync_meta WHERE id=1),sync_seq=(SELECT seq FROM sync_meta WHERE id=1),"
+            + " sync_from='' WHERE id=new.id;END");
+  }
+
+  private void addImportantTasks(SQLiteDatabase db) {
+    db.execSQL("ALTER TABLE notes ADD COLUMN important INTEGER NOT NULL DEFAULT 0");
+    db.execSQL("ALTER TABLE notes ADD COLUMN important_done INTEGER NOT NULL DEFAULT 0");
+    db.execSQL("ALTER TABLE notes ADD COLUMN urgent_lead INTEGER NOT NULL DEFAULT -1");
+    db.execSQL("CREATE TABLE urgent_deliveries(note INTEGER NOT NULL REFERENCES notes(id)"
+        + " ON DELETE CASCADE, deadline INTEGER NOT NULL, PRIMARY KEY(note,deadline))");
   }
 
   /**
@@ -572,7 +607,36 @@ public final class Store extends SQLiteOpenHelper implements Polza.Memory {
     if (timesColumn >= 0) n.reminderTimes = c.getString(timesColumn);
     int attentionColumn = c.getColumnIndex("attention");
     if (attentionColumn >= 0) n.attention = c.getInt(attentionColumn);
+    int importantColumn = c.getColumnIndex("important");
+    if (importantColumn >= 0) n.important = c.getInt(importantColumn) != 0;
+    int doneColumn = c.getColumnIndex("important_done");
+    if (doneColumn >= 0) n.importantDone = c.getInt(doneColumn) != 0;
+    int urgentLeadColumn = c.getColumnIndex("urgent_lead");
+    if (urgentLeadColumn >= 0) n.urgentLead = c.getInt(urgentLeadColumn);
     return n;
+  }
+
+  List<Note> importantNotes() {
+    List<Note> notes = new ArrayList<>();
+    try (Cursor c = getReadableDatabase().rawQuery("SELECT * FROM notes WHERE important=1", null)) {
+      while (c.moveToNext()) notes.add(read(c));
+    }
+    return notes;
+  }
+
+  boolean urgentDelivered(long id, long deadline) {
+    try (Cursor c = getReadableDatabase().rawQuery(
+        "SELECT 1 FROM urgent_deliveries WHERE note=? AND deadline=?",
+        new String[] {Long.toString(id), Long.toString(deadline)})) {
+      return c.moveToFirst();
+    }
+  }
+
+  void markUrgentDelivered(long id, long deadline, long now) {
+    SQLiteDatabase db = getWritableDatabase();
+    db.execSQL("INSERT OR IGNORE INTO urgent_deliveries(note,deadline)"
+        + " SELECT id,? FROM notes WHERE id=?", new Object[] {deadline, id});
+    db.delete("urgent_deliveries", "deadline<=?", new String[] {Long.toString(now)});
   }
 
   public List<Note> notes() {
@@ -620,6 +684,19 @@ public final class Store extends SQLiteOpenHelper implements Polza.Memory {
       while (c.moveToNext()) result.add(read(c));
     }
     return result;
+  }
+
+  /** Локальное дополнение к точному поиску. Вызывается в фоновом потоке. */
+  List<Note> relatedNotes(String query, long folder) {
+    if (SearchQuery.build(query).isEmpty()) return List.of();
+    String folderId = Long.toString(folder);
+    List<Note> scope = new ArrayList<>();
+    try (Cursor c = getReadableDatabase().rawQuery(
+        "SELECT * FROM notes WHERE trashed=0 AND (?='0' OR folder=?)" + AI_FOLDER_FILTER
+            + " ORDER BY updated DESC,id DESC", new String[]{folderId, folderId})) {
+      while (c.moveToNext()) scope.add(read(c));
+    }
+    return SemanticIndex.rank(this, query, scope).matches;
   }
 
   @Override
@@ -856,7 +933,13 @@ public final class Store extends SQLiteOpenHelper implements Polza.Memory {
    */
   public long save(
       long id, String title, String body, long reminder, int repeat, int lead, String times) {
+    return save(id, title, body, reminder, repeat, lead, times, null, null);
+  }
+
+  long save(long id, String title, String body, long reminder, int repeat, int lead, String times,
+      Boolean important, Integer urgentLead) {
     ContentValues v = new ContentValues();
+    putImportance(v, important, urgentLead);
     long now = System.currentTimeMillis();
     Note old = id == 0 ? null : note(id);
     now = old == null ? now : Math.max(now, old.updated + 1);
@@ -900,6 +983,29 @@ public final class Store extends SQLiteOpenHelper implements Polza.Memory {
     if (getWritableDatabase().update("notes", v, "id=?", new String[] {"" + id}) != 1)
       throw new IllegalStateException("Заметка уже удалена");
     return id;
+  }
+
+  private static void putImportance(ContentValues values, Boolean important, Integer urgentLead) {
+    if (important != null) {
+      values.put("important", important ? 1 : 0);
+      if (!important) values.put("important_done", 0);
+    }
+    if (urgentLead != null) values.put("urgent_lead", urgentLead);
+  }
+
+  void saveImportance(long id, Boolean important, Integer urgentLead) {
+    ContentValues values = new ContentValues();
+    putImportance(values, important, urgentLead);
+    if (getWritableDatabase().update("notes", values, "id=? AND trashed=0",
+        new String[] {Long.toString(id)}) != 1)
+      throw new IllegalStateException("Заметка уже удалена");
+  }
+
+  boolean setImportantDone(long id, boolean done) {
+    ContentValues values = new ContentValues();
+    values.put("important_done", done ? 1 : 0);
+    return getWritableDatabase().update("notes", values, "id=? AND important=1 AND trashed=0",
+        new String[] {Long.toString(id)}) == 1;
   }
 
   /** Удаляет заметку насовсем, мимо корзины (слияние видео, удаление из корзины). */
@@ -1292,6 +1398,11 @@ public final class Store extends SQLiteOpenHelper implements Polza.Memory {
     getWritableDatabase().update("notes", v, "id=?", new String[] {"" + id});
   }
 
+  void scheduleSyncedSuggestion(long id) {
+    Note note = note(id);
+    if (note != null && note.trashed == 0 && note.reminder > 0) Reminders.schedule(appContext, note);
+  }
+
   /** Эксперимент «баллы внимания помощника» (docs/ATTENTION-POINTS.md) включён в настройках. */
   public boolean attentionEnabled() {
     return appContext.getSharedPreferences("settings", 0).getBoolean("attentionPoints", false);
@@ -1436,9 +1547,14 @@ public final class Store extends SQLiteOpenHelper implements Polza.Memory {
 
   /** Данные планов на экране «Сегодня» и для ручной сводки; схема не меняется. */
   public List<DayDigest.PlanSource> dayPlanSources(long start, long end) {
+    return dayPlanSources(start, end, false);
+  }
+
+  List<DayDigest.PlanSource> dayPlanSources(long start, long end, boolean hideIncognito) {
     List<DayDigest.PlanSource> out = new ArrayList<>();
     try (Cursor rows = getReadableDatabase().rawQuery(
-        "SELECT id,title,body,plan FROM notes WHERE trashed=0 AND plan<>'' ORDER BY updated DESC,id DESC", null)) {
+        "SELECT id,title,body,plan FROM notes WHERE trashed=0 AND plan<>''"
+            + (hideIncognito ? AI_FOLDER_FILTER : "") + " ORDER BY updated DESC,id DESC", null)) {
       while (rows.moveToNext()) {
         List<PlanTree.Node> steps = PlanTree.parse(rows.getString(3)).scheduledSteps(start, end);
         if (!steps.isEmpty())
@@ -1456,6 +1572,29 @@ public final class Store extends SQLiteOpenHelper implements Polza.Memory {
       while (c.moveToNext()) notes.add(read(c));
     }
     return notes;
+  }
+
+  record UpcomingReminder(long id, String title, long time) {}
+
+  UpcomingReminder nextWidgetReminder(long now, java.time.ZoneId zone) {
+    UpcomingReminder next = null;
+    try (Cursor rows = getReadableDatabase().rawQuery(
+        "SELECT id,title,reminder,repeat_mode,reminder_times FROM notes WHERE trashed=0"
+            + " AND (reminder>=? OR (reminder>0 AND repeat_mode<>0))" + AI_FOLDER_FILTER
+            + " ORDER BY reminder,id", new String[]{Long.toString(now)})) {
+      while (rows.moveToNext()) {
+        long time = rows.getLong(2);
+        int repeat = rows.getInt(3);
+        if (time < now) {
+          time = repeat == ReminderPolicy.REPEAT_LIST
+              ? ReminderPolicy.nextInList(time, ReminderPolicy.parseTimes(rows.getString(4)), now - 1)
+              : ReminderPolicy.nextOccurrence(time, repeat, now - 1, zone);
+        }
+        if (time >= now && (next == null || time < next.time()))
+          next = new UpcomingReminder(rows.getLong(0), rows.getString(1), time);
+      }
+    }
+    return next;
   }
 
   /** Одна транзакция с повторной проверкой расписания после выбора времени. */
@@ -1569,14 +1708,15 @@ public final class Store extends SQLiteOpenHelper implements Polza.Memory {
   }
 
   /**
-   * Чат по заметке, если он уже есть, иначе 0. Чаты «Как продвигается?» помощника тоже привязаны к
-   * заметке, но это не её чат.
+   * Обычное обсуждение или отдельный разбор плана этой заметки, если такой чат уже есть.
    */
-  public long noteChat(long note) {
+  public long noteChat(long note, boolean planning) {
     try (Cursor c =
         getReadableDatabase()
             .rawQuery(
-                "SELECT id FROM chats WHERE note=? AND origin<>'agent' ORDER BY id LIMIT 1",
+                "SELECT id FROM chats WHERE note=? AND "
+                    + (planning ? "origin='plan'" : "origin NOT IN ('agent','plan')")
+                    + " ORDER BY id LIMIT 1",
                 new String[] {"" + note})) {
       return c.moveToFirst() ? c.getLong(0) : 0;
     }
@@ -1654,11 +1794,11 @@ public final class Store extends SQLiteOpenHelper implements Polza.Memory {
     }
   }
 
-  public void message(long chat, String role, String body, JSONArray sources) {
-    message(chat, role, body, sources, null);
+  public long message(long chat, String role, String body, JSONArray sources) {
+    return message(chat, role, body, sources, null);
   }
 
-  public void message(long chat, String role, String body, JSONArray sources, JSONObject draft) {
+  public long message(long chat, String role, String body, JSONArray sources, JSONObject draft) {
     ContentValues v = new ContentValues();
     v.put("chat", chat);
     v.put("role", role);
@@ -1666,7 +1806,7 @@ public final class Store extends SQLiteOpenHelper implements Polza.Memory {
     v.put("sources", sources.toString());
     v.put("created", System.currentTimeMillis());
     v.put("draft", draft == null ? "" : draft.toString());
-    getWritableDatabase().insertOrThrow("messages", null, v);
+    return getWritableDatabase().insertOrThrow("messages", null, v);
   }
 
   public JSONArray messages(long chat) {

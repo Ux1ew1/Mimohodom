@@ -207,9 +207,15 @@ public final class SyncClient {
             if (!n.isEmpty() && !want.contains(n)) want.add(n);
           }
         boolean moreOut = out.more;
+        boolean sendAssistant = incoming.stream().anyMatch(r -> "assistant_decision".equals(r.kind));
+        JSONArray features = v.optJSONArray("features");
+        if (firstPage && features != null)
+          for (int i = 0; i < features.length(); i++)
+            if ("assistant_offers".equals(features.optString(i)))
+              sendAssistant |= store.enableAssistant(peer.device);
         firstPage = false;
-        if (!moreIn && !moreOut) break;
-        if (moreOut) out = store.collect(sent, peer.device, BATCH, false);
+        if (!moreIn && !moreOut && !sendAssistant) break;
+        if (moreOut || sendAssistant) out = store.collect(sent, peer.device, BATCH, false);
         else {
           out = new SyncStore.Batch();
           out.next = sent;
@@ -222,6 +228,11 @@ public final class SyncClient {
     }
     store.progress(peer.device, sent, since, System.currentTimeMillis());
     report.conflicts = report.stats.conflicts;
+    try {
+      syncMemory(link, peer.device);
+    } catch (IOException | JSONException e) {
+      throw new SyncException("Не удалось обменяться памятью Агента: " + e.getMessage(), false);
+    }
 
     // Картинки: скачиваем недостающие, отдаём запрошенные. Сбой одной не прерывает обмен.
     for (String name : files.missing()) {
@@ -248,6 +259,28 @@ public final class SyncClient {
       }
     }
     return report;
+  }
+
+  private void syncMemory(Link link, String peer) throws IOException, SyncException, JSONException {
+    long generation = store.memoryGeneration();
+    if (generation < 0) return;
+    byte[] probe = link.post("/v1/agent-memory", new JSONObject().put("probe", true));
+    if (probe.length == 0 || !new JSONObject(new String(probe, StandardCharsets.UTF_8))
+        .optBoolean("enabled")) return;
+    long[] progress = store.memoryProgress(peer);
+    long sent = progress[0], received = progress[1];
+    while (store.memoryGeneration() == generation) {
+      SyncStore.MemoryBatch out = store.collectMemory(sent);
+      byte[] bytes = link.post("/v1/agent-memory",
+          new JSONObject().put("since", received).put("records", out.records()));
+      if (bytes.length == 0) return;
+      JSONObject reply = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+      if (!reply.optBoolean("enabled")) return;
+      sent = out.next();
+      received = Math.max(received, reply.optLong("next", received));
+      if (!store.receiveMemory(peer, generation, sent, received, reply.optJSONArray("records"))) return;
+      if (!out.more() && !reply.optBoolean("more")) return;
+    }
   }
 
   private JSONObject request(

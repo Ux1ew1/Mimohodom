@@ -228,6 +228,7 @@ pub fn sync_peer(app: &Arc<App>, device: &str) -> Result<Report> {
         let s = app.store.lock().unwrap();
         s.update_peer_progress(&peer.device, Some(sent), Some(since), Some(now_ms()))?;
     }
+    sync_memory(app, &link, &peer.device)?;
 
     // Картинки: скачиваем недостающие, отдаём запрошенные.
     for name in app.missing_images() {
@@ -250,6 +251,58 @@ pub fn sync_peer(app: &Arc<App>, device: &str) -> Result<Report> {
         }
     }
     Ok(report)
+}
+
+fn sync_memory(app: &App, link: &Link, peer: &str) -> Result<()> {
+    use crate::ai::memory;
+    let (generation, (mut sent, mut received)) = {
+        let store = app.store.lock().unwrap();
+        (memory::generation(&store)?, memory::progress(&store, peer)?)
+    };
+    if generation < 0 {
+        return Ok(());
+    }
+    let probe = match link.post("/v1/agent-memory", json!({"probe": true})) {
+        Ok(bytes) => bytes,
+        Err(Failure::Rejected(404)) => return Ok(()),
+        Err(e) => return Err(describe(e)),
+    };
+    if probe.is_empty() || serde_json::from_slice::<Value>(&probe)?["enabled"] != true {
+        return Ok(());
+    }
+    loop {
+        let (records, next, more_out) = {
+            let store = app.store.lock().unwrap();
+            if memory::generation(&store)? != generation {
+                return Ok(());
+            }
+            memory::collect(&store, sent)?
+        };
+        let bytes = link.post("/v1/agent-memory", json!({"since": received, "records": records}))
+            .map_err(describe)?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let reply: Value = serde_json::from_slice(&bytes)?;
+        if reply["enabled"] != true {
+            return Ok(());
+        }
+        sent = next;
+        received = received.max(reply["next"].as_i64().unwrap_or(received));
+        let store = app.store.lock().unwrap();
+        if memory::generation(&store)? != generation {
+            return Ok(());
+        }
+        let tx = store.conn.unchecked_transaction()?;
+        if let Some(records) = reply["records"].as_array() {
+            memory::apply(&store, records)?;
+        }
+        memory::acknowledge(&store, peer, sent, received)?;
+        tx.commit()?;
+        if !more_out && reply["more"] != true {
+            return Ok(());
+        }
+    }
 }
 
 fn describe(f: Failure) -> anyhow::Error {

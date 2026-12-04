@@ -8,7 +8,8 @@ import org.json.JSONArray;
 
 /** Run on a disposable emulator: creates and removes its own records only. */
 public final class SmokeInstrumentation extends Instrumentation {
-  private boolean importOnly, commandOnly, globalSortOnly;
+  private boolean importOnly, commandOnly, globalSortOnly, updateOnly, cloudUpdateOnly, urgentOnly;
+  private boolean memoryOnly, assistantSyncOnly, systemAssistantOnly, systemAssistantPanelOnly;
 
   @Override
   public void onCreate(Bundle args) {
@@ -16,15 +17,50 @@ public final class SmokeInstrumentation extends Instrumentation {
     importOnly = "true".equals(args.getString("importOnly"));
     commandOnly = "true".equals(args.getString("commandOnly"));
     globalSortOnly = "true".equals(args.getString("globalSortOnly"));
+    updateOnly = "true".equals(args.getString("updateOnly"));
+    cloudUpdateOnly = "true".equals(args.getString("cloudUpdateOnly"));
+    urgentOnly = "true".equals(args.getString("urgentOnly"));
+    memoryOnly = "true".equals(args.getString("memoryOnly"));
+    assistantSyncOnly = "true".equals(args.getString("assistantSyncOnly"));
+    systemAssistantOnly = "true".equals(args.getString("systemAssistantOnly"));
+    systemAssistantPanelOnly = "true".equals(args.getString("systemAssistantPanelOnly"));
     start();
   }
 
   @Override
   public void onStart() {
     Bundle result = new Bundle();
-    if (importOnly || commandOnly || globalSortOnly) {
+    if (importOnly || commandOnly || globalSortOnly || updateOnly || cloudUpdateOnly || urgentOnly
+        || memoryOnly || assistantSyncOnly || systemAssistantOnly || systemAssistantPanelOnly) {
       try {
-        if (globalSortOnly) {
+        if (systemAssistantPanelOnly) {
+          SystemAssistantPanelTest.run(this);
+          result.putString("stream", "PASS: two answers inside the system assistant panel\n");
+        } else if (systemAssistantOnly) {
+          SystemAssistantStorageTest.run(getTargetContext());
+          result.putString("stream", "PASS: assistant conversation history, screenshots and retry\n");
+        } else if (assistantSyncOnly) {
+          AssistantSyncStorageTest.run(getTargetContext());
+          result.putString("stream", "PASS: phone offers, desktop decisions and receipts\n");
+        } else if (memoryOnly) {
+          AgentMemoryStorageTest.run(getTargetContext());
+          result.putString("stream", "PASS: Agent memory migration, learning, provenance and deletion\n");
+        } else if (urgentOnly) {
+          UrgentNotificationsTest.run(getTargetContext());
+          result.putString("stream", "PASS: Android urgent deadline scheduling and delivery\n");
+        } else if (cloudUpdateOnly) {
+          Context context = getTargetContext();
+          long installed = AppUpdates.versionCode(
+              context.getPackageManager().getPackageInfo(context.getPackageName(), 0));
+          AppUpdateManifest update = AppUpdates.check(context, installed);
+          require(update != null, "Published Android release");
+          AppUpdates.download(context, update);
+          result.putString("stream", "PASS: Downloaded and verified " + update.versionName() + "\n");
+        } else if (updateOnly) {
+          verifyUpdateDiscovery(getTargetContext());
+          verifyUpdateArchives(getTargetContext());
+          result.putString("stream", "PASS: Android update sources, package, version and signer checks\n");
+        } else if (globalSortOnly) {
           GlobalSortStorageTest.run(getTargetContext());
           result.putString("stream", "PASS: global sort scopes, archive, trash and rollback\n");
         } else if (commandOnly) {
@@ -45,6 +81,8 @@ public final class SmokeInstrumentation extends Instrumentation {
     long id = 0, chat = 0;
     try (Store db = new Store(getTargetContext())) {
       GlobalSortStorageTest.run(getTargetContext());
+      AssistantSyncStorageTest.run(getTargetContext());
+      SystemAssistantStorageTest.run(getTargetContext());
       ManagerStorageTest.run(getTargetContext());
       ImportStorageTest.run(getTargetContext());
       checkToday(db);
@@ -294,6 +332,84 @@ public final class SmokeInstrumentation extends Instrumentation {
       require(db.markScheduledStep(id, step) && db.markScheduledStep(id, step), "Step retry");
       require(PlanTree.parse(db.plan(id)).find(step.id).done, "Retry keeps step checked");
     } finally { db.delete(id); }
+  }
+
+  private static void verifyUpdateDiscovery(Context context) throws Exception {
+    String fixture = new org.json.JSONObject().put("packageName", "app.fastnotes")
+        .put("versionCode", 84).put("versionName", "0.11.9").put("size", 20_000_000)
+        .put("sha256", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").toString();
+    AppUpdateManifest direct = AppUpdates.check((url, limit) -> {
+      require(url.endsWith("/latest/download/mimohodom-update.json"), "Direct manifest is tried first");
+      return fixture;
+    });
+    require(direct.versionCode() == 84, "Direct manifest works without the release API");
+    AppUpdateManifest fallback = AppUpdates.check((url, limit) -> {
+      if (url.contains("/latest/download/")) throw new java.io.EOFException("Test connection closed");
+      if (url.startsWith("https://api.github.com/"))
+        return "[{\"tag_name\":\"desktop-v1.0.0\"},{\"tag_name\":\"android-v0.11.9\"}]";
+      require(url.endsWith("/download/android-v0.11.9/mimohodom-update.json"),
+          "Fallback uses the stable Android tag");
+      return fixture;
+    });
+    require(direct.equals(fallback), "Both update sources return the same manifest");
+
+    var cache = context.getSharedPreferences("test-app-updates", Context.MODE_PRIVATE);
+    long now = 86_400_000L;
+    AppUpdates.FeedReader unavailable = (url, limit) -> {
+      throw new javax.net.ssl.SSLHandshakeException("Test connection closed");
+    };
+    try {
+      cache.edit().clear().commit();
+      require(direct.equals(AppUpdates.check(cache, 83, now, (url, limit) -> fixture)),
+          "A successful update check is saved");
+      require(direct.equals(AppUpdates.check(cache, 83, now + 1000, (url, limit) -> {
+        throw new AssertionError("Reopening the update prompt must not make a request");
+      })), "An immediate repeat reuses the saved release");
+      require(direct.equals(AppUpdates.check(cache, 83, now + 600_000L, unavailable)),
+          "Both GitHub sources can be offline for a delayed repeat");
+      rejectCachedUpdate(cache, 84, now + 1000, unavailable);
+      rejectCachedUpdate(cache, 83, now + 7 * 60 * 60_000L, unavailable);
+    } finally {
+      cache.edit().clear().commit();
+    }
+  }
+
+  private static void rejectCachedUpdate(SharedPreferences cache, long installed, long now,
+      AppUpdates.FeedReader reader) throws Exception {
+    try {
+      AppUpdates.check(cache, installed, now, reader);
+    } catch (javax.net.ssl.SSLHandshakeException expected) {
+      return;
+    }
+    throw new AssertionError("An installed or expired release was reused");
+  }
+
+  /** Uses synthetic APKs placed in cache/update-test by the local verification run. */
+  private static void verifyUpdateArchives(Context context) throws Exception {
+    java.io.File root = new java.io.File(context.getCacheDir(), "update-test");
+    java.io.File valid = new java.io.File(root, "valid.apk");
+    var packages = context.getPackageManager();
+    var archive = packages.getPackageArchiveInfo(valid.getAbsolutePath(), 0);
+    require(archive != null, "Signed update fixture is present");
+    long installed = AppUpdates.versionCode(packages.getPackageInfo(context.getPackageName(), 0));
+    int nextCode = Math.toIntExact(installed + 1);
+    AppUpdateManifest next = new AppUpdateManifest(nextCode, archive.versionName, 1, "");
+    AppUpdates.verify(context, valid, next);
+    rejectUpdate(context, new java.io.File(root, "wrong-signer.apk"), next, "Подпись");
+    rejectUpdate(context, new java.io.File(root, "other-package.apk"), next, "APK не подходит");
+    rejectUpdate(context, valid,
+        new AppUpdateManifest(nextCode + 1, next.versionName(), 1, ""), "APK не подходит");
+  }
+
+  private static void rejectUpdate(Context context, java.io.File apk, AppUpdateManifest update,
+      String detail) throws Exception {
+    try {
+      AppUpdates.verify(context, apk, update);
+    } catch (java.io.IOException expected) {
+      require(expected.getMessage().startsWith(detail), "Expected update rejection: " + detail);
+      return;
+    }
+    throw new AssertionError("Accepted invalid update " + apk.getName());
   }
 
   private static void require(boolean ok, String name) {

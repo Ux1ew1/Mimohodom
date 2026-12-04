@@ -46,6 +46,11 @@ pub struct Note {
     pub metadata: String,
     pub sync_ts: i64,
     pub sync_seq: i64,
+    pub important: bool,
+    #[serde(rename = "importantDone")]
+    pub important_done: bool,
+    #[serde(rename = "urgentLead")]
+    pub urgent_lead: i64,
 }
 
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
@@ -96,6 +101,42 @@ pub struct Peer {
     pub secret: Vec<u8>,
 }
 
+pub(crate) const EDITOR_DRAFT_KEY: &str = "editor.draft";
+
+#[derive(Clone, Copy, Default)]
+pub(crate) enum NoteOrder {
+    CreatedNewest,
+    CreatedOldest,
+    #[default]
+    Updated,
+}
+
+impl NoteOrder {
+    pub(crate) fn from_setting(value: &str) -> Self {
+        match value {
+            "created-newest" => Self::CreatedNewest,
+            "created-oldest" => Self::CreatedOldest,
+            _ => Self::Updated,
+        }
+    }
+
+    fn sql(self) -> &'static str {
+        match self {
+            Self::CreatedNewest => "created DESC,id DESC",
+            Self::CreatedOldest => "created ASC,id ASC",
+            Self::Updated => "updated DESC,id DESC",
+        }
+    }
+
+    pub(crate) fn compare(self, a: &Note, b: &Note) -> std::cmp::Ordering {
+        match self {
+            Self::CreatedNewest => (b.created, b.id).cmp(&(a.created, a.id)),
+            Self::CreatedOldest => (a.created, a.id).cmp(&(b.created, b.id)),
+            Self::Updated => (b.updated, b.id).cmp(&(a.updated, a.id)),
+        }
+    }
+}
+
 pub struct Store {
     pub conn: Connection,
 }
@@ -118,6 +159,9 @@ pub struct Chat {
     pub title: String,
     pub created: i64,
     pub last: i64,
+    pub by_note: bool,
+    pub by_agent: bool,
+    pub question: Option<String>,
 }
 
 
@@ -157,9 +201,9 @@ CREATE TRIGGER IF NOT EXISTS messages_sync_upd AFTER UPDATE OF body,sources,draf
 END;
 ";
 
-const NOTE_COLS: &str = "id,uid,title,body,created,updated,reminder,repeat_mode,lead_minutes,image,folder,title_auto,ai_checked,metadata,sync_ts,sync_seq";
+pub(crate) const NOTE_COLS: &str = "id,uid,title,body,created,updated,reminder,repeat_mode,lead_minutes,image,folder,title_auto,ai_checked,metadata,sync_ts,sync_seq,important,important_done,urgent_lead";
 
-fn read_note(r: &Row) -> rusqlite::Result<Note> {
+pub(crate) fn read_note(r: &Row) -> rusqlite::Result<Note> {
     Ok(Note {
         id: r.get(0)?,
         uid: r.get(1)?,
@@ -177,10 +221,13 @@ fn read_note(r: &Row) -> rusqlite::Result<Note> {
         metadata: r.get(13)?,
         sync_ts: r.get(14)?,
         sync_seq: r.get(15)?,
+        important: r.get(16)?,
+        important_done: r.get(17)?,
+        urgent_lead: r.get(18)?,
     })
 }
 
-const FOLDER_COLS: &str = "f.id,f.uid,f.name,f.key,f.created,f.auto,(SELECT count(*) FROM notes n WHERE n.folder=f.id),f.sync_ts,f.sync_seq,f.incognito";
+const FOLDER_COLS: &str = "f.id,f.uid,f.name,f.key,f.created,f.auto,(SELECT count(*) FROM notes n WHERE n.folder=f.id AND coalesce(n.trashed,0)=0),f.sync_ts,f.sync_seq,f.incognito";
 
 fn read_folder(r: &Row) -> rusqlite::Result<Folder> {
     Ok(Folder {
@@ -203,6 +250,7 @@ impl Store {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
         let s = Store { conn };
         s.migrate()?;
+        s.track_privacy_changes()?;
         Ok(s)
     }
 
@@ -211,7 +259,44 @@ impl Store {
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
         let s = Store { conn };
         s.migrate()?;
+        s.track_privacy_changes()?;
         Ok(s)
+    }
+
+    fn track_privacy_changes(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "CREATE TEMP TABLE privacy_revision (revision INTEGER NOT NULL);
+             INSERT INTO privacy_revision VALUES (0);
+             CREATE TEMP TRIGGER privacy_folder_update AFTER UPDATE OF incognito ON main.folders
+             WHEN old.incognito <> new.incognito BEGIN
+                 UPDATE privacy_revision SET revision=revision+1;
+             END;
+             CREATE TEMP TRIGGER privacy_folder_insert AFTER INSERT ON main.folders
+             WHEN new.incognito=1 BEGIN
+                 UPDATE privacy_revision SET revision=revision+1;
+             END;
+             CREATE TEMP TRIGGER privacy_folder_delete AFTER DELETE ON main.folders
+             WHEN old.incognito=1 BEGIN
+                 UPDATE privacy_revision SET revision=revision+1;
+             END;
+             CREATE TEMP TRIGGER privacy_note_move AFTER UPDATE OF folder ON main.notes
+             WHEN old.folder<>new.folder AND EXISTS(
+                 SELECT 1 FROM folders WHERE incognito=1 AND id IN (old.folder,new.folder))
+             BEGIN
+                 UPDATE privacy_revision SET revision=revision+1;
+             END;",
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn privacy_revision(&self) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT revision FROM privacy_revision", [], |r| r.get(0))?)
+    }
+
+    pub(crate) fn require_privacy_revision(&self, revision: i64) -> Result<()> {
+        anyhow::ensure!(self.privacy_revision()? == revision,
+            "Режим инкогнито изменился во время запроса. Повторите запрос.");
+        Ok(())
     }
 
     fn migrate(&self) -> Result<()> {
@@ -343,7 +428,54 @@ impl Store {
             )?;
             tx.commit()?;
         }
+        if version < 6 {
+            let tx = self.conn.unchecked_transaction()?;
+            let has_trash = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('notes') WHERE name='trashed')",
+                [], |row| row.get::<_, bool>(0))?;
+            if !has_trash {
+                self.conn.execute_batch("ALTER TABLE notes ADD COLUMN trashed INTEGER;")?;
+            }
+            self.conn.execute_batch(crate::ai::memory::SCHEMA)?;
+            self.conn.execute_batch("PRAGMA user_version=6;")?;
+            tx.commit()?;
+        }
+        if version < 7 {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute_batch("ALTER TABLE notes ADD COLUMN suggestion_times TEXT;
+                              ALTER TABLE notes ADD COLUMN plan TEXT;
+                              ALTER TABLE notes ADD COLUMN reminder_times TEXT;
+                              PRAGMA user_version=7;")?;
+            tx.commit()?;
+        }
+        if version < 8 {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute_batch(crate::sync::assistant::SCHEMA)?;
+            tx.execute_batch("PRAGMA user_version=8;")?;
+            tx.commit()?;
+        }
+        if version < 9 {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "ALTER TABLE notes ADD COLUMN important INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE notes ADD COLUMN important_done INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE notes ADD COLUMN urgent_lead INTEGER NOT NULL DEFAULT -1;
+                 PRAGMA user_version=9;",
+            )?;
+            tx.commit()?;
+        }
+        if version < 10 {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute_batch(crate::semantic::SCHEMA)?;
+            tx.execute_batch("PRAGMA user_version=10;")?;
+            tx.commit()?;
+        }
         Ok(())
+    }
+
+    pub fn note_details(&self, id: i64) -> Result<(Option<String>, Option<String>)> {
+        Ok(self.conn.query_row("SELECT plan,reminder_times FROM notes WHERE id=?1", [id],
+            |r| Ok((r.get(0)?, r.get(1)?)))?)
     }
 
     // ---------- служебное ----------
@@ -421,7 +553,7 @@ impl Store {
     /// всегда передвигается вперёд).
     pub fn reminder_notes(&self, min: i64) -> Result<Vec<Note>> {
         let mut st = self.conn.prepare(&format!(
-            "SELECT {} FROM notes WHERE reminder>0 AND (reminder>=?1 OR repeat_mode<>0) ORDER BY reminder",
+            "SELECT {} FROM notes WHERE coalesce(trashed,0)=0 AND important_done=0 AND reminder>0 AND (reminder>=?1 OR repeat_mode<>0) ORDER BY reminder",
             NOTE_COLS
         ))?;
         let rows = st.query_map(params![min], read_note)?;
@@ -432,7 +564,7 @@ impl Store {
     /// серии — все, чьё ближайшее время не позже конца окна.
     pub fn calendar_notes(&self, from: i64, to: i64) -> Result<Vec<Note>> {
         let mut st = self.conn.prepare(&format!(
-            "SELECT {} FROM notes WHERE reminder>0 AND ((reminder>=?1 AND reminder<?2) OR (repeat_mode<>0 AND reminder<?2)) ORDER BY reminder",
+            "SELECT {} FROM notes WHERE coalesce(trashed,0)=0 AND reminder>0 AND ((reminder>=?1 AND reminder<?2) OR (repeat_mode<>0 AND reminder<?2)) ORDER BY reminder",
             NOTE_COLS
         ))?;
         let rows = st.query_map(params![from, to], read_note)?;
@@ -444,6 +576,31 @@ impl Store {
     pub fn advance_reminder(&self, id: i64, expected: i64, next: i64) -> Result<bool> {
         let n = self.conn.execute("UPDATE notes SET reminder=?3 WHERE id=?1 AND reminder=?2", params![id, expected, next])?;
         Ok(n == 1)
+    }
+
+    pub(crate) fn write_importance(&self, id: i64, important: Option<bool>, done: Option<bool>, lead: Option<i64>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE notes SET important=coalesce(?2,important),
+             important_done=CASE WHEN coalesce(?2,important)=0 THEN 0 ELSE coalesce(?3,important_done) END,
+             urgent_lead=coalesce(?4,urgent_lead) WHERE id=?1",
+            params![id, important, done, lead.map(crate::reminders::clean_urgent_lead)],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_important_done(&self, id: i64, expected: i64, done: bool) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let note = self.note(id)?.ok_or_else(|| anyhow!("Заметка удалена"))?;
+        anyhow::ensure!(!self.is_trashed(id)? && note.important && note.sync_ts == expected,
+            "Задача изменилась. Откройте её заново.");
+        if note.important_done != done {
+            let (ts, seq) = self.stamp()?;
+            tx.execute("UPDATE notes SET important_done=?2,sync_ts=?3,sync_seq=?4,sync_from='' WHERE id=?1",
+                params![id, done, ts, seq])?;
+            crate::reminders::on_completion_changed(self, id)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     // ---------- индекс поиска ----------
@@ -480,15 +637,20 @@ impl Store {
 
     /// Список: все заметки, по папке и/или по поиску. Новые правки сверху.
     pub fn notes(&self, query: &str, folder: Option<i64>) -> Result<Vec<Note>> {
+        self.ordered_notes(query, folder, NoteOrder::Updated)
+    }
+
+    pub(crate) fn ordered_notes(&self, query: &str, folder: Option<i64>, order: NoteOrder) -> Result<Vec<Note>> {
         let mut out = Vec::new();
         let q = query.trim();
+        let order = order.sql();
         if q.is_empty() {
             let (sql, p): (String, Vec<i64>) = match folder {
                 Some(f) => (
-                    format!("SELECT {} FROM notes WHERE folder=?1 ORDER BY updated DESC,id DESC", NOTE_COLS),
+                    format!("SELECT {NOTE_COLS} FROM notes WHERE folder=?1 AND coalesce(trashed,0)=0 ORDER BY {order}"),
                     vec![f],
                 ),
-                None => (format!("SELECT {} FROM notes ORDER BY updated DESC,id DESC", NOTE_COLS), vec![]),
+                None => (format!("SELECT {NOTE_COLS} FROM notes WHERE coalesce(trashed,0)=0 ORDER BY {order}"), vec![]),
             };
             let mut st = self.conn.prepare(&sql)?;
             let rows = st.query_map(rusqlite::params_from_iter(p), read_note)?;
@@ -502,13 +664,13 @@ impl Store {
             return Ok(out);
         }
         let mut sql = format!(
-            "SELECT {} FROM notes WHERE id IN (SELECT rowid FROM notes_fts WHERE notes_fts MATCH ?1)",
+            "SELECT {} FROM notes WHERE coalesce(trashed,0)=0 AND id IN (SELECT rowid FROM notes_fts WHERE notes_fts MATCH ?1)",
             NOTE_COLS
         );
         if folder.is_some() {
             sql.push_str(" AND folder=?2");
         }
-        sql.push_str(" ORDER BY updated DESC LIMIT 200");
+        sql.push_str(&format!(" ORDER BY {order} LIMIT 200"));
         let mut st = self.conn.prepare(&sql)?;
         let rows = match folder {
             Some(f) => st.query_map(params![m, f], read_note)?.collect::<Vec<_>>(),
@@ -526,6 +688,17 @@ impl Store {
 
     /// Сохраняет заметку (создаёт при `id == None`). Логика полей — порт Android `Store.save`.
     pub fn save_note(&self, input: &SaveInput) -> Result<Note> {
+        self.save_note_details(input, None, None)
+    }
+
+    pub fn save_note_details(&self, input: &SaveInput, plan: Option<&str>, times: Option<&str>) -> Result<Note> {
+        let tx = self.conn.unchecked_transaction()?;
+        let note = self.write_note(input, plan, times)?;
+        tx.commit()?;
+        Ok(note)
+    }
+
+    pub(crate) fn write_note(&self, input: &SaveInput, plan: Option<&str>, times: Option<&str>) -> Result<Note> {
         let id = input.id.filter(|i| *i != 0);
         let old = match id {
             Some(i) => Some(self.note(i)?.ok_or_else(|| anyhow!("Заметка уже удалена"))?),
@@ -559,7 +732,6 @@ impl Store {
             _ => old.as_ref().map(|o| o.folder).unwrap_or(0),
         };
         let (ts, seq) = self.stamp()?;
-        let tx = self.conn.unchecked_transaction()?;
         let row_id = match old {
             None => {
                 let uid = random_hex(16);
@@ -574,30 +746,117 @@ impl Store {
             }
             Some(o) => {
                 self.conn.execute(
-                    "UPDATE notes SET title=?2,body=?3,updated=?4,reminder=?5,repeat_mode=?6,lead_minutes=?7,image=?8,folder=?9,title_auto=?10,metadata=?11,search_text=?12,sync_ts=?13,sync_seq=?14,sync_from='',suggestion=0,suggestion_reason='',ai_failed=0 WHERE id=?1",
+                    "UPDATE notes SET title=?2,body=?3,updated=?4,reminder=?5,repeat_mode=?6,lead_minutes=?7,image=?8,folder=?9,title_auto=?10,metadata=?11,search_text=?12,sync_ts=?13,sync_seq=?14,sync_from='',suggestion=0,suggestion_reason='',suggestion_times=NULL,ai_failed=0 WHERE id=?1",
                     params![o.id, title, body, now, reminder, repeat, lead, images, folder, title_auto as i64, meta.to_string(), search, ts, seq],
                 )?;
                 o.id
             }
         };
+        self.conn.execute(
+            "UPDATE notes SET plan=coalesce(?2,plan),reminder_times=CASE WHEN repeat_mode=5 THEN coalesce(?3,reminder_times) ELSE NULL END WHERE id=?1",
+            params![row_id, plan, times],
+        )?;
         self.fts_put(row_id, &title, &body, &search)?;
-        tx.commit()?;
         self.note(row_id)?.ok_or_else(|| anyhow!("заметка не найдена после сохранения"))
+    }
+
+    pub fn trashed_notes(&self) -> Result<Vec<(i64, String, i64, i64)>> {
+        let mut st = self.conn.prepare(
+            "SELECT n.id,n.title,n.trashed,1+(SELECT count(*) FROM note_members m
+               JOIN notes member ON member.id=m.note WHERE m.top=n.id AND member.trashed=n.trashed)
+             FROM notes n WHERE n.trashed>0 AND NOT EXISTS(
+               SELECT 1 FROM note_members m JOIN notes top ON top.id=m.top
+               WHERE m.note=n.id AND top.trashed=n.trashed)
+             ORDER BY n.trashed DESC,n.id DESC",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn is_trashed(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1 AND trashed>0)",
+            [id], |r| r.get(0),
+        )?)
+    }
+
+    pub fn set_trashed(&self, id: i64, trash: bool, whole_stack: bool) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.write_trashed(id, trash, whole_stack)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn write_trashed(&self, id: i64, trash: bool, whole_stack: bool) -> Result<()> {
+        let previous = self.conn.query_row("SELECT coalesce(trashed,0) FROM notes WHERE id=?1",
+            [id], |r| r.get::<_, i64>(0)).optional()?;
+        let previous = previous.filter(|at| (*at == 0) == trash)
+            .ok_or_else(|| anyhow!("Состояние заметки уже изменилось"))?;
+        let mut targets = vec![id];
+        if !trash || whole_stack {
+            let mut query = self.conn.prepare(
+                "SELECT n.id FROM note_members m JOIN notes n ON n.id=m.note
+                 WHERE m.top=?1 AND coalesce(n.trashed,0)=?2",
+            )?;
+            targets.extend(query.query_map(params![id, previous], |r| r.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?);
+        }
+        if trash {
+            self.conn.execute("DELETE FROM note_members WHERE note=?1", [id])?;
+            if !whole_stack {
+                self.unstack(id)?;
+            }
+            self.stacks_cleanup()?;
+        }
+        let trashed = if trash { now_ms() } else { 0 };
+        for id in targets {
+            let (ts, seq) = self.stamp()?;
+            self.conn.execute("UPDATE notes SET trashed=?2,sync_ts=?3,sync_seq=?4,sync_from='' WHERE id=?1",
+                params![id, trashed, ts, seq])?;
+            if trash { crate::reminders::on_deleted(self, id)?; }
+        }
+        Ok(())
+    }
+
+    pub fn purge_trash(&self, id: Option<i64>, through: i64) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let targets = {
+            let mut query = tx.prepare(
+                "SELECT n.id FROM notes n WHERE n.trashed>0 AND n.trashed<=?2 AND
+                 (?1 IS NULL OR n.id=?1 OR EXISTS(
+                   SELECT 1 FROM note_members m JOIN notes top ON top.id=m.top
+                   WHERE m.note=n.id AND top.id=?1 AND top.trashed=n.trashed))",
+            )?;
+            let rows = query.query_map(params![id, through], |r| r.get::<_, i64>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for id in &targets {
+            self.delete_note_inner(*id)?;
+            crate::reminders::on_deleted(self, *id)?;
+        }
+        self.stacks_cleanup()?;
+        tx.commit()?;
+        Ok(targets.len())
     }
 
     /// Удаляет заметку и оставляет надгробие для синхронизации. Возвращает имена её картинок.
     pub fn delete_note(&self, id: i64) -> Result<Vec<String>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let images = self.delete_note_inner(id)?;
+        self.stacks_cleanup()?;
+        tx.commit()?;
+        Ok(images)
+    }
+
+    fn delete_note_inner(&self, id: i64) -> Result<Vec<String>> {
         let Some(n) = self.note(id)? else { return Ok(vec![]) };
         let (ts, seq) = self.stamp()?;
-        let tx = self.conn.unchecked_transaction()?;
         self.conn.execute("DELETE FROM notes WHERE id=?1", params![id])?;
         self.fts_del(id)?;
         self.conn.execute(
             "INSERT OR REPLACE INTO tombstones(kind,uid,ts,seq,from_peer) VALUES('note',?1,?2,?3,'')",
             params![n.uid, ts, seq],
         )?;
-        self.stacks_cleanup()?;
-        tx.commit()?;
         Ok(n.images)
     }
 
@@ -612,6 +871,12 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    pub(crate) fn editor_draft_images(&self) -> Result<Vec<String>> {
+        let Some(raw) = self.setting(EDITOR_DRAFT_KEY) else { return Ok(Vec::new()) };
+        let input: SaveInput = serde_json::from_str(&raw)?;
+        Ok(input.images.unwrap_or_default())
     }
 
     /// Картинки, на которые ссылаются сообщения чатов (блок `[[img:…]]`).
@@ -651,12 +916,15 @@ impl Store {
     /// Заметки-кандидаты для ответа ИИ (порт `Store.candidates`).
     pub fn candidates(&self, query: &str, now: i64) -> Result<Vec<Note>> {
         let mut result = self.notes(query, None)?;
-        let incognito = self.incognito_folders()?;
-        result.retain(|n| !incognito.contains(&n.folder));
+        let mut blocked = self.conn.prepare("SELECT id FROM notes WHERE trashed<>0
+            OR folder IN (SELECT id FROM folders WHERE incognito=1)")?;
+        let blocked = blocked.query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<std::collections::HashSet<i64>>>()?;
+        result.retain(|n| !blocked.contains(&n.id));
         let mut ids: std::collections::HashSet<i64> = result.iter().map(|n| n.id).collect();
         let q = policy::normalize(query);
         if q.contains("ближайш") || q.contains("напомин") || q.contains("сегодня") || q.contains("завтра") {
-            let mut st = self.conn.prepare(&format!("SELECT {} FROM notes WHERE reminder>=?1 AND folder NOT IN (SELECT id FROM folders WHERE incognito=1) ORDER BY reminder LIMIT 16", NOTE_COLS))?;
+            let mut st = self.conn.prepare(&format!("SELECT {} FROM notes WHERE reminder>=?1 AND coalesce(trashed,0)=0 AND folder NOT IN (SELECT id FROM folders WHERE incognito=1) ORDER BY reminder LIMIT 16", NOTE_COLS))?;
             for n in st.query_map(params![now], read_note)? {
                 let n = n?;
                 if ids.insert(n.id) {
@@ -665,7 +933,7 @@ impl Store {
             }
         }
         if result.is_empty() {
-            let mut st = self.conn.prepare(&format!("SELECT {} FROM notes WHERE folder NOT IN (SELECT id FROM folders WHERE incognito=1) ORDER BY updated DESC LIMIT 24", NOTE_COLS))?;
+            let mut st = self.conn.prepare(&format!("SELECT {} FROM notes WHERE coalesce(trashed,0)=0 AND folder NOT IN (SELECT id FROM folders WHERE incognito=1) ORDER BY updated DESC LIMIT 24", NOTE_COLS))?;
             for n in st.query_map([], read_note)? {
                 result.push(n?);
             }
@@ -673,18 +941,21 @@ impl Store {
         Ok(result)
     }
 
-    fn incognito_folders(&self) -> Result<std::collections::HashSet<i64>> {
-        let mut stmt = self.conn.prepare("SELECT id FROM folders WHERE incognito=1")?;
-        let rows = stmt.query_map([], |row| row.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
     pub fn ai_allowed(&self, note: i64) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM notes n LEFT JOIN folders f ON n.folder=f.id
-               WHERE n.id=?1 AND coalesce(f.incognito,0)=0)",
+               WHERE n.id=?1 AND coalesce(n.trashed,0)=0 AND coalesce(f.incognito,0)=0)",
             params![note], |row| row.get(0),
         )?)
+    }
+
+    pub(crate) fn ai_sources_allowed(&self, sources: &[serde_json::Value]) -> Result<bool> {
+        for source in sources {
+            if !self.ai_allowed(source["id"].as_i64().unwrap_or(0))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Отпечаток всех заметок для ключа кеша ответов: любая правка делает старый ответ негодным.
@@ -726,11 +997,43 @@ impl Store {
 
     pub fn chats(&self) -> Result<Vec<Chat>> {
         let mut st = self.conn.prepare(
-            "SELECT c.id,c.title,c.created,coalesce((SELECT max(created) FROM messages m WHERE m.chat=c.id),c.created) AS last
-             FROM chats c ORDER BY last DESC, c.id DESC",
+            "SELECT c.id,c.title,c.created,coalesce(m.created,c.created) AS last,
+                    c.kind<>1 AND (c.kind=2 OR c.linked_note_uid<>''), c.kind=1,
+                    CASE WHEN c.kind=1 AND m.role='assistant' AND
+                         (NOT EXISTS(SELECT 1 FROM messages u WHERE u.chat=c.id AND u.role='user')
+                          OR instr(m.draft,'\"kind\":\"progress\"')>0)
+                    THEN m.body END
+             FROM chats c LEFT JOIN messages m ON m.id=(
+               SELECT id FROM messages WHERE chat=c.id ORDER BY created DESC,id DESC LIMIT 1
+             ) ORDER BY last DESC, c.id DESC",
         )?;
-        let rows = st.query_map([], |r| Ok(Chat { id: r.get(0)?, title: r.get(1)?, created: r.get(2)?, last: r.get(3)? }))?;
+        let rows = st.query_map([], |r| Ok(Chat {
+            id: r.get(0)?, title: r.get(1)?, created: r.get(2)?, last: r.get(3)?,
+            by_note: r.get(4)?, by_agent: r.get(5)?, question: r.get(6)?,
+        }))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn search_chats(&self, query: &str) -> Result<Vec<Chat>> {
+        let query = query.trim().to_lowercase();
+        let mut chats = self.chats()?;
+        if query.is_empty() { return Ok(chats); }
+        let mut matched = std::collections::HashSet::new();
+        let mut statement = self.conn.prepare("SELECT chat,body FROM messages")?;
+        let rows = statement.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (chat, body) = row?;
+            if !matched.contains(&chat) && crate::ai::text::split(&body).0.to_lowercase().contains(&query) {
+                matched.insert(chat);
+            }
+        }
+        chats.retain(|chat| matched.contains(&chat.id) || chat.title.to_lowercase().contains(&query));
+        Ok(chats)
+    }
+
+    pub(crate) fn chat_model_key(&self, chat: i64) -> Result<String> {
+        let uid: String = self.conn.query_row("SELECT uid FROM chats WHERE id=?1", [chat], |r| r.get(0))?;
+        Ok(format!("ai.chatModel.{uid}"))
     }
 
     pub fn rename_chat(&self, id: i64, title: &str) -> Result<()> {
@@ -743,7 +1046,10 @@ impl Store {
 
     pub fn delete_chat(&self, id: i64) -> Result<()> {
         // Сообщения уходят каскадом (внешний ключ), надгробие остаётся только у чата.
-        self.conn.execute("DELETE FROM chats WHERE id=?1", params![id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM settings WHERE k=(SELECT 'ai.chatModel.' || uid FROM chats WHERE id=?1)", [id])?;
+        tx.execute("DELETE FROM chats WHERE id=?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -765,7 +1071,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    fn message(&self, id: i64) -> Result<Option<Message>> {
+    pub(crate) fn message(&self, id: i64) -> Result<Option<Message>> {
         Ok(self
             .conn
             .query_row("SELECT id,chat,role,body,sources,draft,created FROM messages WHERE id=?1", params![id], read_message)
@@ -775,23 +1081,35 @@ impl Store {
     /// Сохраняет предложенную заметку (с правками пользователя) и снимает предложение.
     pub fn accept_draft(&self, message: i64, title: &str, body: &str) -> Result<Note> {
         let m = self.message(message)?.filter(|m| m.draft.is_object()).ok_or_else(|| anyhow!("Предложение уже обработано"))?;
+        let mut sources = m.sources.as_array().cloned().unwrap_or_default();
+        anyhow::ensure!(self.ai_sources_allowed(&sources)?, "Доступ к источникам изменился.");
         if m.draft.get("kind").and_then(|k| k.as_str()) == Some("reminders") {
             return Err(anyhow!("Это предложение напоминаний"));
         }
         if body.trim().is_empty() && title.trim().is_empty() {
             return Err(anyhow!("Заметка пустая"));
         }
-        let note = self.save_note(&SaveInput { title: title.to_string(), body: body.to_string(), lead: -1, ..Default::default() })?;
+        let tx = self.conn.unchecked_transaction()?;
+        let mut input = SaveInput { title: title.into(), body: body.into(), lead: -1, ..Default::default() };
+        if m.draft["kind"] == "linked_edit" {
+            let linked: String = tx.query_row("SELECT linked_note_uid FROM chats WHERE id=?1", [m.chat], |r| r.get(0))?;
+            let old = self.note_by_uid(&linked)?.ok_or_else(|| anyhow!("Заметка удалена"))?;
+            if !self.ai_allowed(old.id)? || m.draft["uid"] != old.uid || m.draft["revision"] != old.sync_ts {
+                return Err(anyhow!("Заметка изменилась. Запросите новую правку."));
+            }
+            input.id = Some(old.id); input.reminder = old.reminder; input.repeat = old.repeat; input.lead = old.lead;
+        }
+        let note = self.write_note(&input, None, None)?;
         let same = title.trim() == m.draft["title"].as_str().unwrap_or("") && body.trim() == m.draft["body"].as_str().unwrap_or("");
         if same {
             self.apply_metadata(note.id, note.updated, &m.draft["metadata"])?;
         }
-        let mut sources = m.sources.as_array().cloned().unwrap_or_default();
         sources.push(serde_json::json!({"id": note.id, "title": note.title}));
         self.conn.execute(
             "UPDATE messages SET draft='',sources=?2 WHERE id=?1",
             params![message, serde_json::Value::Array(sources).to_string()],
         )?;
+        tx.commit()?;
         Ok(note)
     }
 
@@ -804,6 +1122,7 @@ impl Store {
         let now = now_ms();
         let items = m.draft["items"].as_array().cloned().unwrap_or_default();
         let mut sources = m.sources.as_array().cloned().unwrap_or_default();
+        anyhow::ensure!(self.ai_sources_allowed(&sources)?, "Доступ к источникам изменился.");
         let mut created = Vec::new();
         for (i, item) in items.iter().enumerate() {
             let at = item["at"].as_i64().unwrap_or(0);
@@ -869,6 +1188,13 @@ impl Store {
 
     /// Создаёт папку или возвращает существующую с тем же ключом. 0 — имя недопустимо.
     pub fn create_folder(&self, name: &str, auto: bool) -> Result<i64> {
+        let tx = self.conn.unchecked_transaction()?;
+        let id = self.write_folder(name, auto)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub(crate) fn write_folder(&self, name: &str, auto: bool) -> Result<i64> {
         if !policy::folder_valid(name) {
             return Ok(0);
         }
@@ -881,16 +1207,18 @@ impl Store {
             return Ok(id);
         }
         let uid = folder_uid(&key);
+        self.insert_folder(name, &key, &uid, auto)
+    }
+
+    pub(crate) fn insert_folder(&self, name: &str, key: &str, uid: &str, auto: bool) -> Result<i64> {
         // Папка с этим uid могла быть удалена: надгробие снимаем, новая запись новее.
         let (ts, seq) = self.stamp()?;
-        let tx = self.conn.unchecked_transaction()?;
         self.conn.execute("DELETE FROM tombstones WHERE kind='folder' AND uid=?1", params![uid])?;
         self.conn.execute(
             "INSERT INTO folders(uid,name,key,created,auto,sync_ts,sync_seq,sync_from) VALUES(?1,?2,?3,?4,?5,?6,?7,'')",
             params![uid, policy::folder_clean(name), key, now_ms(), auto as i64, ts, seq],
         )?;
         let id = self.conn.last_insert_rowid();
-        tx.commit()?;
         Ok(id)
     }
 
@@ -913,6 +1241,20 @@ impl Store {
             params![id, policy::folder_clean(name), key, ts, seq],
         )?;
         Ok(n == 1)
+    }
+
+    pub fn set_folder_incognito(&self, id: i64, on: bool) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let folder = self.folder(id)?.ok_or_else(|| anyhow!("Папка удалена"))?;
+        if folder.incognito != on {
+            let (ts, seq) = self.stamp()?;
+            tx.execute(
+                "UPDATE folders SET incognito=?2,sync_ts=?3,sync_seq=?4,sync_from='' WHERE id=?1",
+                params![id, on, ts, seq],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Удаляет папку; заметки возвращаются в «Все заметки» и получают новый ts.
@@ -1169,15 +1511,21 @@ mod tests {
         let s = Store::open_memory().unwrap();
         s.conn
             .execute_batch(
-                "DROP TRIGGER chats_sync_ins; DROP TRIGGER chats_sync_upd; DROP TRIGGER chats_sync_del;
+                "DROP TRIGGER privacy_folder_update; DROP TRIGGER privacy_folder_insert;
+                 DROP TRIGGER privacy_folder_delete; DROP TRIGGER privacy_note_move;
+                 DROP TRIGGER chats_sync_ins; DROP TRIGGER chats_sync_upd; DROP TRIGGER chats_sync_del;
                  DROP TRIGGER messages_sync_ins; DROP TRIGGER messages_sync_upd;
                  DROP INDEX chats_seq; DROP INDEX messages_seq; DROP TABLE stack_sync;
+                 DROP TABLE IF EXISTS phone_offers;
+                 DROP TRIGGER notes_embedding_changed; DROP TABLE note_embeddings;
                  ALTER TABLE chats DROP COLUMN uid; ALTER TABLE chats DROP COLUMN sync_ts;
                  ALTER TABLE chats DROP COLUMN sync_seq; ALTER TABLE chats DROP COLUMN sync_from;
                  ALTER TABLE chats DROP COLUMN linked_note_uid;
                  ALTER TABLE folders DROP COLUMN incognito;
                  ALTER TABLE messages DROP COLUMN uid; ALTER TABLE messages DROP COLUMN sync_ts;
                  ALTER TABLE messages DROP COLUMN sync_seq; ALTER TABLE messages DROP COLUMN sync_from;
+                 ALTER TABLE notes DROP COLUMN suggestion_times; ALTER TABLE notes DROP COLUMN plan; ALTER TABLE notes DROP COLUMN reminder_times;
+                 ALTER TABLE notes DROP COLUMN important; ALTER TABLE notes DROP COLUMN important_done; ALTER TABLE notes DROP COLUMN urgent_lead;
                  PRAGMA user_version=3;
                  INSERT INTO chats(title,created) VALUES('Старый',1000),('Второй',2000);
                  INSERT INTO messages(chat,role,body,created) VALUES(1,'user','a',1100),(1,'assistant','b',1200),(2,'user','c',2100);",
@@ -1199,7 +1547,7 @@ mod tests {
         assert!(seqs.iter().all(|q| *q > seq_before));
         assert_eq!(s.current_seq().unwrap(), *seqs.iter().max().unwrap());
         let version: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 10);
         // новая строка после миграции нумеруется триггером
         let c = s.new_chat("Новый").unwrap();
         let (uid, seq): (String, i64) = s.conn.query_row("SELECT uid,sync_seq FROM chats WHERE id=?1", params![c], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();

@@ -2,6 +2,8 @@ package app.fastnotes;
 
 public final class Note {
   public long id, created, updated, reminder;
+  public boolean important, importantDone;
+  public int urgentLead = -1;
   public String title, body;
   public String image = "";
   public String metadata = "{}", searchText = "";

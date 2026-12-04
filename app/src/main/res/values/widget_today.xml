@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_today">Сегодня</string>
+    <string name="widget_today_description">Ближайшее напоминание, шаги на сегодня и быстрая заметка.</string>
+    <string name="widget_add">+ Заметка</string>
+    <string name="widget_no_reminders">Нет ближайших напоминаний</string>
+    <string name="widget_no_steps">Нет незавершённых шагов на сегодня</string>
+    <string name="widget_reminder">%1$s · %2$s</string>
+    <string name="widget_step">• %1$s</string>
+
+    <style name="TodayWidgetStep">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:gravity">center_vertical</item>
+        <item name="android:minHeight">24dp</item>
+        <item name="android:ellipsize">end</item>
+        <item name="android:maxLines">1</item>
+        <item name="android:textColor">#43564B</item>
+        <item name="android:textSize">14sp</item>
+    </style>
+</resources>

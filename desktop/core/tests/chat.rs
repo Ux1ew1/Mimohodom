@@ -66,6 +66,100 @@ fn setup(name: &str, replies: Vec<(u16, Value)>) -> (Arc<App>, Arc<Mutex<Vec<Val
 }
 
 #[test]
+fn agent_memory_learns_and_syncs_with_sources_and_deletions() {
+    use mimo_core::sync::{client, pairing, server};
+    use sha2::{Digest, Sha256};
+
+    fn ask(app: &Arc<App>, text: &str) -> i64 {
+        let id = dispatch(app, "chat_new", json!({})).unwrap().as_i64().unwrap();
+        dispatch(app, "chat_send", json!({"chat": id, "text": text})).unwrap();
+        assert_eq!(wait(app)["state"]["error"], "");
+        id
+    }
+
+    fn proposed(facts: Value) -> (u16, Value) {
+        reply(&format!("Понял. [[agent_memory]]{facts}[[/agent_memory]]"))
+    }
+
+    fn texts(app: &Arc<App>) -> Vec<String> {
+        let state = dispatch(app, "agent_memory", json!({})).unwrap();
+        state["facts"].as_array().unwrap().iter()
+            .map(|f| f["text"].as_str().unwrap().to_string()).collect()
+    }
+
+    let brief = "Я предпочитаю краткие ответы";
+    let detailed = "Теперь я предпочитаю подробные ответы";
+    let project = "Проект Атлас ведём в Казани";
+    let rule = "Обзоры мы всегда пишем по пятницам";
+    let back = "Снова хочу краткие ответы";
+    let uid = format!("{:x}", Sha256::digest("я предпочитаю краткие ответы".as_bytes()));
+    let newer_id = format!("{:x}", Sha256::digest("теперь я предпочитаю подробные ответы".as_bytes()));
+    let (a, seen) = setup("memory-a", vec![
+        reply("Добрый день."),
+        proposed(json!([
+            {"category":"preference","text":brief,"note":0,"quote":brief},
+            {"category":"project","text":project,"note":1,"quote":project},
+            {"category":"rule","text":"Чужая догадка","note":0,"quote":"Этого нет"}
+        ])),
+        proposed(json!([{"category":"preference","text":detailed,"note":0,"quote":detailed,"replace":uid}])),
+        proposed(json!([{"category":"preference","text":brief,"note":0,"quote":back,"replace":newer_id}])),
+    ]);
+    let (b, _) = setup("memory-b", vec![
+        proposed(json!([{"category":"rule","text":rule,"note":0,"quote":rule}])),
+    ]);
+    assert_eq!(dispatch(&a, "agent_memory", json!({})).unwrap()["enabled"], false);
+    ask(&a, "Привет");
+    assert!(!seen.lock().unwrap()[0]["messages"][0]["content"].as_str().unwrap().contains("[[agent_memory]]"));
+
+    dispatch(&a, "agent_memory_enable", json!({"on": true})).unwrap();
+    let folder = dispatch(&a, "create_folder", json!({"name": "Проекты"})).unwrap();
+    let note = dispatch(&a, "save_note", json!({"title": "Атлас", "body": project, "folder":folder})).unwrap();
+    assert_eq!(note["id"], 1);
+    let learned = ask(&a, brief);
+    assert_eq!(texts(&a).len(), 2);
+    assert_eq!(dispatch(&a, "chat_messages", json!({"chat": learned})).unwrap()[1]["body"], "Понял.");
+    ask(&a, detailed);
+    assert!(seen.lock().unwrap()[2]["messages"][0]["content"].as_str().unwrap().contains(brief));
+    assert!(!texts(&a).contains(&brief.to_string()));
+    ask(&a, back);
+    assert!(texts(&a).contains(&brief.to_string()));
+
+    let port = server::start(&a, 0).unwrap();
+    let code = pairing::new_code(&a).unwrap();
+    let uri = format!("{}&h=127.0.0.1:{port}", code.uri.split("&h=").next().unwrap());
+    let peer = pairing::accept_code(&b, &uri).unwrap();
+    client::sync_peer(&b, &peer.device).unwrap();
+    assert!(texts(&b).is_empty(), "memory disabled on the other device");
+
+    dispatch(&b, "agent_memory_enable", json!({"on": true})).unwrap();
+    ask(&b, rule);
+    client::sync_peer(&b, &peer.device).unwrap();
+    for app in [&a, &b] {
+        let entries = texts(app);
+        assert_eq!(entries.len(), 3, "{entries:?}");
+        assert!(entries.iter().any(|v| v == rule));
+        assert!(entries.iter().any(|v| v == brief));
+    }
+
+    dispatch(&a, "folder_incognito", json!({"id":folder,"on":true})).unwrap();
+    client::sync_peer(&b, &peer.device).unwrap();
+    assert!(!texts(&a).contains(&project.to_string()));
+    assert!(!texts(&b).contains(&project.to_string()));
+    dispatch(&a, "folder_incognito", json!({"id":folder,"on":false})).unwrap();
+    client::sync_peer(&b, &peer.device).unwrap();
+    assert!(texts(&b).contains(&project.to_string()));
+
+    dispatch(&a, "save_note", json!({"id": note["id"], "title": "Атлас", "body":"Архивный проект"})).unwrap();
+    client::sync_peer(&b, &peer.device).unwrap();
+    assert!(!texts(&b).contains(&project.to_string()));
+    dispatch(&b, "agent_memory_clear", json!({})).unwrap();
+    client::sync_peer(&b, &peer.device).unwrap();
+    client::sync_peer(&b, &peer.device).unwrap();
+    assert!(texts(&a).is_empty() && texts(&b).is_empty());
+    server::stop(&a);
+}
+
+#[test]
 fn chat_answer_draft_and_retry() {
     let (app, seen) = setup(
         "answer",
@@ -113,6 +207,54 @@ fn chat_answer_draft_and_retry() {
     // Без ключа отправить нельзя.
     dispatch(&app, "ai_key_set", json!({"key": ""})).unwrap();
     assert!(dispatch(&app, "chat_send", json!({"chat": chat, "text": "ещё"})).is_err());
+}
+
+#[test]
+fn selected_chat_model_and_fallback_retry_reuse_the_failed_message() {
+    let (app, seen) = setup("fallback", vec![(500, json!({})), reply("Готово")]);
+    let chat = dispatch(&app, "chat_new", json!({})).unwrap();
+    dispatch(&app, "chat_model", json!({"chat":chat,"model":"primary/selected"})).unwrap();
+    dispatch(&app, "setting_set", json!({"key":"ai.fallbackModel","value":"backup/selected"})).unwrap();
+    dispatch(&app, "setting_set", json!({"key":"ai.maxTokens","value":"0"})).unwrap();
+    dispatch(&app, "chat_send", json!({"chat":chat,"text":"Проверка"})).unwrap();
+    let failed = wait(&app)["state"]["failed_message"].clone();
+    dispatch(&app, "chat_retry", json!({"chat":chat})).unwrap();
+    assert_eq!(wait(&app)["state"]["error"], "");
+
+    let messages = dispatch(&app, "chat_messages", json!({"chat":chat})).unwrap();
+    assert_eq!(messages.as_array().unwrap().len(), 2);
+    assert_eq!(messages[0]["id"], failed);
+    assert_eq!(messages[1]["body"], "Готово");
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests[0]["model"], "primary/selected");
+    assert_eq!(requests[1]["model"], "backup/selected");
+    assert!(requests.iter().all(|request| request.get("max_tokens").is_none()));
+    assert!(dispatch(&app, "chat_retry", json!({"chat":chat})).is_err());
+}
+
+#[test]
+fn chat_search_and_assistant_reply_in_the_same_thread() {
+    let (app, _) = setup("feed", vec![reply("Хороший план")]);
+    let own = dispatch(&app, "chat_new", json!({"title":"Личный чат"})).unwrap();
+    let note = dispatch(&app, "save_note", json!({"title":"Поездка","body":"Чемодан"})).unwrap();
+    let linked = dispatch(&app, "note_chat", json!({"id":note["id"]})).unwrap();
+    let helper = app.store.lock().unwrap().new_assistant_chat("Вопрос дня", "Что в планах?", &[]).unwrap();
+    app.store.lock().unwrap().add_message(own.as_i64().unwrap(), "user", "Берём ТЕРМОС", &[], None).unwrap();
+
+    let found = dispatch(&app, "chat_search", json!({"query":"термос"})).unwrap();
+    assert_eq!(found[0]["id"], own);
+    assert_eq!(found[0]["by_note"], false);
+    let chats = dispatch(&app, "chats", json!({})).unwrap();
+    let find = |id: &Value| chats.as_array().unwrap().iter().find(|c| &c["id"] == id).unwrap();
+    assert_eq!(find(&linked)["by_note"], true);
+    assert_eq!(find(&json!(helper))["question"], "Что в планах?");
+
+    dispatch(&app, "chat_send", json!({"chat":helper,"text":"Собрать чемодан"})).unwrap();
+    assert_eq!(wait(&app)["state"]["error"], "");
+    let messages = dispatch(&app, "chat_messages", json!({"chat":helper})).unwrap();
+    assert_eq!(messages[1]["body"], "Собрать чемодан");
+    let chats = dispatch(&app, "chats", json!({})).unwrap();
+    assert!(chats.as_array().unwrap().iter().find(|c| c["id"] == helper).unwrap()["question"].is_null());
 }
 
 #[test]

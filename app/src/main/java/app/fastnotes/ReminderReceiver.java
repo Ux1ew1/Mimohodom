@@ -6,6 +6,10 @@ public final class ReminderReceiver extends BroadcastReceiver {
   @Override
   public void onReceive(Context c, Intent intent) {
     long id = intent.getLongExtra("id", 0);
+    if (UrgentNotifications.ACTION.equals(intent.getAction())) {
+      UrgentNotifications.receive(c, id, intent.getLongExtra("deadline", 0));
+      return;
+    }
     if (CheckInJob.ACTION.equals(intent.getAction())) {
       CheckInJob.onAlarm(c);
       return;
@@ -52,6 +56,8 @@ public final class ReminderReceiver extends BroadcastReceiver {
         return;
       }
       Reminders.fire(c, n, false);
+    } finally {
+      if (!snoozed) TodayWidget.refresh(c);
     }
   }
 }

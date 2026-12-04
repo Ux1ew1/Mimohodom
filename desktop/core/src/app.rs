@@ -43,6 +43,7 @@ pub struct App {
     pub ai_base: Mutex<String>,
     /// Уведомления о напоминаниях, которые оболочка ещё не показала.
     pub notices: Mutex<Vec<crate::reminders::Notice>>,
+    pub(crate) sort_preview: Mutex<Option<crate::decks::SortPreview>>,
 }
 
 /// Файл картинки моложе этого срока не удаляется, даже если на него ещё никто не ссылается:
@@ -61,20 +62,25 @@ impl App {
             video: Mutex::new(VideoState::default()),
             ai_base: Mutex::new(crate::ai::polza::DEFAULT_BASE.to_string()),
             notices: Mutex::new(Vec::new()),
+            sort_preview: Mutex::new(None),
         })
     }
 
     pub fn open(dir: &Path) -> Result<Arc<App>> {
         std::fs::create_dir_all(dir.join("images"))?;
         let store = Store::open(&dir.join("mimohodom.db"))?;
-        Ok(Self::build(dir, store, Box::new(SystemKeys)))
+        let app = Self::build(dir, store, Box::new(SystemKeys));
+        app.expire_trash()?;
+        Ok(app)
     }
 
     /// База в файле, но ключ ИИ только в памяти: отладочный сервер не трогает системное хранилище.
     pub fn open_dev(dir: &Path) -> Result<Arc<App>> {
         std::fs::create_dir_all(dir.join("images"))?;
         let store = Store::open(&dir.join("mimohodom.db"))?;
-        Ok(Self::build(dir, store, Box::new(MemoryKeys::default())))
+        let app = Self::build(dir, store, Box::new(MemoryKeys::default()));
+        app.expire_trash()?;
+        Ok(app)
     }
 
     pub fn open_memory(dir: &Path) -> Result<Arc<App>> {
@@ -85,6 +91,13 @@ impl App {
 
     pub fn ai_base(&self) -> String {
         self.ai_base.lock().unwrap().clone()
+    }
+
+    pub(crate) fn expire_trash(&self) -> Result<()> {
+        let cutoff = crate::store::now_ms() - crate::api::TRASH_RETENTION_MS;
+        let count = self.store.lock().unwrap().purge_trash(None, cutoff)?;
+        if count > 0 { self.cleanup_images(); }
+        Ok(())
     }
 
     pub fn images_dir(&self) -> PathBuf {
@@ -113,16 +126,15 @@ impl App {
         out
     }
 
-    /// Удаляет старые файлы, на которые уже не ссылается ни одна заметка и ни одно сообщение чата.
+    /// Удаляет старые файлы, на которые не ссылаются заметки, чаты и черновик редактора.
     pub fn cleanup_images(&self) {
         let used = {
             let st = self.store.lock().unwrap();
-            let mut u = st.image_names().unwrap_or_default();
-            match st.chat_image_names() {
-                Ok(c) => u.extend(c),
-                // Не смогли прочитать чаты — ничего не удаляем.
-                Err(_) => return,
-            }
+            let (Ok(mut u), Ok(chats), Ok(draft)) =
+                (st.image_names(), st.chat_image_names(), st.editor_draft_images())
+            else { return };
+            u.extend(chats);
+            u.extend(draft);
             u
         };
         let now = SystemTime::now();
