@@ -631,9 +631,13 @@ pub fn dispatch(app: &Arc<App>, cmd: &str, args: Value) -> Result<Value> {
             }
             Ok(json!(true))
         }
-        "command_apply" => {
+        "command_select" => {
             let selected: Vec<i64> = serde_json::from_value(args["selected"].clone())?;
-            crate::commands::apply(&app.store.lock().unwrap(),i(&args,"message"),&selected)?;
+            crate::commands::select(&app.store.lock().unwrap(), i(&args,"message"), &selected)?;
+            Ok(json!(true))
+        }
+        "command_apply" => {
+            crate::commands::apply(&app.store.lock().unwrap(), i(&args,"message"))?;
             Ok(json!(true))
         }
         "command_undo" => {

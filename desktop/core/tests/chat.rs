@@ -66,6 +66,94 @@ fn setup(name: &str, replies: Vec<(u16, Value)>) -> (Arc<App>, Arc<Mutex<Vec<Val
 }
 
 #[test]
+fn confirmed_commands_create_important_task_and_clear_only_completed_plans() {
+    use mimo_core::store::{now_ms, SaveInput};
+
+    let app = App::open_memory(&temp("commands")).unwrap();
+    let at = now_ms() + 86_400_000;
+    let plan = |done| json!({"v":1,"nodes":[{"id":"s","k":"step","t":"Шаг","d":done,
+        "c":[{"id":"i","k":"item","t":"Вложенный шаг","d":true}]}]}).to_string();
+    let times = json!([at, at + 86_400_000]).to_string();
+    let (a, b, unfinished, private) = {
+        let st = app.store.lock().unwrap();
+        let note = |title: &str, done, folder| {
+            st.save_note_details(&SaveInput { title: title.into(), reminder: at,
+                repeat: 5, lead: 25, folder, ..Default::default() }, Some(&plan(done)), Some(&times)).unwrap()
+        };
+        let folder = st.create_folder("Приватные", false).unwrap();
+        st.set_folder_incognito(folder, true).unwrap();
+        (note("План А", true, None), note("План Б", true, None),
+            note("Незавершённый план", false, None), note("Приватный план", true, Some(folder)))
+    };
+    let command = |value: Value| reply(&format!("[[command]]{value}[[/command]]"));
+    let (base, seen) = fake(vec![
+        command(json!({"kind":"create","important":true,"title":"Подать заявление","body":"Приложить копию","deadline":at})),
+        command(json!({"kind":"clear_reminders","notes":[a.id,b.id]})),
+        command(json!({"kind":"clear_reminders","notes":[unfinished.id]})),
+        reply(r#"[[command]]{"kind":"create","deadline":}[[/command]]"#),
+    ]);
+    *app.ai_base.lock().unwrap() = base;
+    dispatch(&app, "ai_key_set", json!({"key":"test-key"})).unwrap();
+    dispatch(&app, "setting_set", json!({"key":"ai.model","value":"test/model"})).unwrap();
+    let chat = dispatch(&app, "chat_new", json!({})).unwrap();
+    let ask = |text| {
+        dispatch(&app, "chat_send", json!({"chat":chat,"text":text})).unwrap();
+        assert_eq!(wait(&app)["state"]["error"], "");
+        dispatch(&app, "chat_messages", json!({"chat":chat})).unwrap()
+            .as_array().unwrap().last().unwrap().clone()
+    };
+    let create = ask("Создай важную задачу подать заявление завтра");
+    let create_args = json!({"message":create["id"]});
+    assert_eq!(create["draft"]["deadline"], at);
+    assert_eq!(app.store.lock().unwrap().count_notes().unwrap(), 4);
+    dispatch(&app, "command_apply", create_args.clone()).unwrap();
+    assert!(dispatch(&app, "command_apply", create_args.clone()).is_err());
+    let made = app.store.lock().unwrap().notes("Подать заявление", None).unwrap().pop().unwrap();
+    assert!(made.important);
+    assert!(!made.important_done);
+    assert_eq!(made.reminder, at);
+    assert_eq!(made.body, "Приложить копию");
+    dispatch(&app, "command_undo", create_args).unwrap();
+    assert!(app.store.lock().unwrap().is_trashed(made.id).unwrap());
+
+    let clear = ask("Сними напоминания у завершённых планов");
+    let clear_args = json!({"message":clear["id"]});
+    dispatch(&app, "command_select", json!({"message":clear["id"],"selected":[b.id]})).unwrap();
+    let messages = dispatch(&app, "chat_messages", json!({"chat":chat})).unwrap();
+    assert_eq!(messages.as_array().unwrap().last().unwrap()["draft"]["selected"], json!([b.id]));
+    {
+        let st = app.store.lock().unwrap();
+        st.save_note(&SaveInput { id: Some(a.id), title: a.title.clone(), body: "Новая правка".into(),
+            reminder: at, repeat: 5, lead: 25, ..Default::default() }).unwrap();
+    }
+    dispatch(&app, "command_apply", clear_args.clone()).unwrap();
+    {
+        let st = app.store.lock().unwrap();
+        assert_eq!(st.note(a.id).unwrap().unwrap().reminder, at);
+        assert_eq!(st.note(b.id).unwrap().unwrap().reminder, 0);
+        assert_eq!(st.note(b.id).unwrap().unwrap().repeat, 0);
+        assert_eq!(st.note_details(b.id).unwrap().1, None);
+    }
+    dispatch(&app, "command_undo", clear_args.clone()).unwrap();
+    assert!(dispatch(&app, "command_undo", clear_args).is_err());
+    {
+        let st = app.store.lock().unwrap();
+        let restored = st.note(b.id).unwrap().unwrap();
+        assert_eq!((restored.reminder, restored.repeat, restored.lead), (at, 5, 25));
+        assert_eq!(st.note_details(b.id).unwrap().1, Some(times));
+        assert_eq!(st.note(unfinished.id).unwrap().unwrap().reminder, at);
+        assert_eq!(st.note(private.id).unwrap().unwrap().reminder, at);
+    }
+    assert!(ask("Сними напоминание у незавершённого плана")["draft"].is_null());
+    assert!(ask("Создай важную задачу на завтра утром")["draft"].is_null());
+    let seen = seen.lock().unwrap();
+    let prompt = seen[1]["messages"][0]["content"].as_str().unwrap();
+    assert!(prompt.contains("\"plan_completed\":true"));
+    assert!(!prompt.contains(&unfinished.title));
+    assert!(!prompt.contains(&private.title));
+}
+
+#[test]
 fn agent_memory_learns_and_syncs_with_sources_and_deletions() {
     use mimo_core::sync::{client, pairing, server};
     use sha2::{Digest, Sha256};

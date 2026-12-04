@@ -1208,17 +1208,61 @@ function commandOffer(m) {
     } }));
     return box;
   }
-  const selected = new Set(d.rows.map(r => r.id));
+  const rows = d.rows || [];
+  const create = d.action === "create";
+  const selected = new Set(d.selected ?? rows.map(r => r.id));
+  const inputs = [];
+  let busy = false;
+  const update = () => {
+    apply.disabled = busy || (!create && !selected.size);
+    dismiss.disabled = busy;
+    for (const input of inputs) input.disabled = busy;
+  };
   const apply = el("button", { class: "primary", text: "Применить", onclick: async () => {
-    try { await rpc("command_apply", { message: m.id, selected: [...selected] }); await reload(); await refreshChat(); } catch (e) { fail(e); }
+    busy = true;
+    update();
+    try { await rpc("command_apply", { message: m.id }); await reload(); await refreshChat(); }
+    catch (e) { fail(e); }
+    finally { busy = false; update(); }
   } });
-  box.append(el("p", { text: d.action === "folder" ? "Перенести в папку «" + d.folder + "»" : "Добавить даты: " + d.times.map(fmtDate).join(", ") }));
-  for (const r of d.rows) box.append(el("label", {}, el("input", { type: "checkbox", checked: true, onchange: e => {
-    if (e.target.checked) selected.add(r.id); else selected.delete(r.id); apply.disabled = !selected.size;
-  } }), r.title));
-  box.append(apply, el("button", { text: "Отклонить", onclick: async () => {
+  const dismiss = el("button", { text: "Отклонить", onclick: async () => {
+    busy = true;
+    update();
     try { await rpc("draft_dismiss", { message: m.id }); await refreshChat(); } catch (e) { fail(e); }
-  } }));
+    finally { busy = false; update(); }
+  } });
+  if (create) {
+    box.append(el("p", { text: "Важная задача · " + fmtDate(d.deadline) }), el("b", { text: d.title }));
+    if (d.body) box.append(el("div", { class: "txt", text: d.body }));
+  } else {
+    const description = {
+      folder: () => "Перенести в папку «" + d.folder + "»",
+      remind: () => "Добавить даты: " + d.times.map(fmtDate).join(", "),
+      clear_reminders: () => "Снять напоминания у завершённых планов",
+    };
+    box.append(el("p", { text: description[d.action]?.() }));
+  }
+  for (const r of rows) {
+    const input = el("input", { type: "checkbox", checked: selected.has(r.id), onchange: async e => {
+      const next = new Set(selected);
+      if (e.target.checked) next.add(r.id); else next.delete(r.id);
+      busy = true;
+      update();
+      try {
+        await rpc("command_select", { message: m.id, selected: [...next] });
+        if (e.target.checked) selected.add(r.id); else selected.delete(r.id);
+        d.selected = [...next];
+      } catch (e) {
+        input.checked = selected.has(r.id);
+        fail(e);
+      } finally { busy = false; update(); }
+    } });
+    const reminder = d.action === "clear_reminders" && r.reminder ? " · " + fmtDate(r.reminder) : "";
+    inputs.push(input);
+    box.append(el("label", {}, input, r.title + reminder));
+  }
+  box.append(apply, dismiss);
+  update();
   return box;
 }
 function bubble(m) {

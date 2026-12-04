@@ -123,13 +123,14 @@ pub fn prepare(
     tail: &str,
     now: i64,
 ) -> Result<Prepared> {
-    prepare_with_memory(store, query, history, model, max_tokens, guidance, images, tail, now, None, None)
+    prepare_with_memory(store, query, history, model, max_tokens, guidance, images, tail, now, None, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_with_memory(
     store: &Store, query: &str, history: &[(String, String)], model: &str, max_tokens: i64,
     guidance: &str, images: Vec<Value>, tail: &str, now: i64, message_id: Option<i64>, linked: Option<&Note>,
+    command: Option<&str>,
 ) -> Result<Prepared> {
     let mut retrieval = query.to_string();
     for (role, content) in history.iter().skip(history.len().saturating_sub(4)) {
@@ -138,7 +139,12 @@ fn prepare_with_memory(
             retrieval.push_str(content);
         }
     }
-    let all = if let Some(note) = linked { vec![note.clone()] } else { store.candidates(&retrieval, now)? };
+    let all = match (linked, command) {
+        (Some(note), _) => vec![note.clone()],
+        (_, Some("create")) => Vec::new(),
+        (_, Some("clear_reminders")) => crate::commands::completed_candidates(store)?,
+        _ => store.candidates(&retrieval, now)?,
+    };
     let total = store.count_notes()?;
     let selected = if linked.is_some() { all } else { text::select(all, &retrieval, now) };
     let mut context = Vec::new();
@@ -146,7 +152,7 @@ fn prepare_with_memory(
     for n in &selected {
         let fragment = text::excerpt(&n.body, &retrieval, 1500.min(remaining));
         remaining = remaining.saturating_sub(fragment.chars().count());
-        context.push(json!({
+        let mut row = json!({
             "id": n.id,
             "title": n.title,
             "text": fragment,
@@ -155,7 +161,11 @@ fn prepare_with_memory(
             "timezone": zone(),
             "search_hints_unverified": text::metadata_hints(&n.metadata, 500),
             "reminder": if n.reminder > 0 { json!(date(n.reminder)) } else { Value::Null },
-        }));
+        });
+        if command == Some("clear_reminders") {
+            row["plan_completed"] = json!(true);
+        }
+        context.push(row);
     }
     let mut system = system_prompt(selected.len(), total, &serde_json::to_string(&context)?);
     let mut memory_session = None;
@@ -167,6 +177,9 @@ fn prepare_with_memory(
     }
     if !guidance.is_empty() {
         system = format!("{}\n{}", guidance, system);
+    }
+    if let Some(action) = command {
+        system = format!("Тип команды из запроса: {action}.\n{system}");
     }
     let mut messages = vec![json!({"role": "system", "content": system})];
     let mut budget: i64 = 6000;
@@ -543,8 +556,10 @@ fn run(app: &Arc<App>, chat: i64, query: &str, images: &[String], cfg: &Settings
     // Чат, который начал помощник вопросом о планах: ведёт его как собеседник и сам записывает итог.
     let assistant_chat = app.store.lock().unwrap().chat_kind(chat) == 1;
     let guidance = if assistant_chat { format!("{}\n{}", super::checkin::follow_up(), guidance) } else { guidance };
-    let command = !assistant_chat && linked_note.is_none() && chat_images.is_empty() && crate::commands::requested(query);
-    let guidance = if command { crate::commands::GUIDANCE.to_owned() } else { guidance };
+    let command = if !assistant_chat && linked_note.is_none() && chat_images.is_empty() {
+        crate::commands::requested(query)
+    } else { None };
+    let guidance = if command.is_some() { crate::commands::GUIDANCE.to_owned() } else { guidance };
     let guidance = if linked_note.is_some() {
         format!("Обсуждается одна открытая заметка. Если пользователь просит её изменить, предложи новый полный текст и заголовок через блок [[draft]]. Пользователь применит правку кнопкой. {guidance}")
     } else { guidance };
@@ -561,14 +576,15 @@ fn run(app: &Arc<App>, chat: i64, query: &str, images: &[String], cfg: &Settings
         let st = app.store.lock().unwrap();
         st.require_privacy_revision(privacy)?;
         let p = prepare_with_memory(&st, query, &clean, &model, max_tokens, &guidance, parts,
-            tail, now, (chat_images.is_empty() && linked_note.is_none()).then_some(message_id), linked_note.as_ref())?;
+            tail, now, (chat_images.is_empty() && linked_note.is_none() && command.is_none()).then_some(message_id),
+            linked_note.as_ref(), command)?;
         let c = st.cached(&p.hash)?;
         (p, c)
     };
     let timeout = if prepared.with_images { 180 } else { 60 };
     let (response, was_cached) = match cached.and_then(|c| serde_json::from_str::<Value>(&c).ok()) {
         Some(v) => (v, true),
-        None if cfg.stream && !command => (polza::stream(&base, &cfg.key, &prepared.payload, timeout, |raw| {
+        None if cfg.stream && command.is_none() => (polza::stream(&base, &cfg.key, &prepared.payload, timeout, |raw| {
             let mut state = app.chat.lock().unwrap();
             let st = app.store.lock().unwrap();
             st.require_privacy_revision(privacy)?;
@@ -616,8 +632,10 @@ fn run(app: &Arc<App>, chat: i64, query: &str, images: &[String], cfg: &Settings
     if !was_cached {
         st.cache(&prepared.hash, &response.to_string())?;
     }
-    for (id, revision, meta) in &answer.metadata_updates {
-        st.apply_metadata(*id, *revision, meta)?;
+    if command.is_none() {
+        for (id, revision, meta) in &answer.metadata_updates {
+            st.apply_metadata(*id, *revision, meta)?;
+        }
     }
     let mut created = 0;
     if let (Some(note), Some(draft)) = (&linked_note, answer.draft.as_mut()) {
@@ -634,10 +652,19 @@ fn run(app: &Arc<App>, chat: i64, query: &str, images: &[String], cfg: &Settings
         answer.text.push_str(&format!("\n\nЗаметка создана [[note:{}]].", note.id));
         answer.draft = None;
     }
-    let extra = if command {
+    let extra = if let Some(action) = command {
         let raw = response.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or("");
-        let draft = crate::commands::preview(raw,&prepared.selected,&st.device()?.0,now_ms());
-        answer.text = if draft.is_some() { "Проверьте изменения и выберите заметки." } else { "Ничего не изменено. Уточните заметки и действие." }.into();
+        let draft = if response.pointer("/choices/0/finish_reason").and_then(Value::as_str) == Some("length") {
+            None
+        } else {
+            crate::commands::preview(&st, raw, action, &prepared.selected, now_ms())?
+        };
+        answer.text = match (draft.is_some(), action) {
+            (true, "create") => "Проверьте задачу и срок.",
+            (true, _) => "Проверьте изменения и выберите заметки.",
+            (false, "create") => "Задача не создана. Уточните её название и срок.",
+            (false, _) => "Ничего не изменено. Уточните заметки и действие.",
+        }.into();
         draft
     } else { answer.reminders.clone().or(answer.draft.clone()) };
     let tx = st.conn.unchecked_transaction()?;

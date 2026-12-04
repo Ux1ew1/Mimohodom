@@ -2,6 +2,33 @@ use crate::store::Store;
 use anyhow::{anyhow, ensure, Result};
 use serde_json::{json, Value};
 
+pub(crate) fn completed(raw: Option<&str>) -> bool {
+    let Some(plan) = raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok()) else {
+        return false;
+    };
+    let mut has_step = false;
+    completed_nodes(&plan["nodes"], 1, &mut has_step) && has_step
+}
+
+fn completed_nodes(nodes: &Value, depth: usize, has_step: &mut bool) -> bool {
+    let Some(nodes) = nodes.as_array() else {
+        return false;
+    };
+    nodes.iter().all(|node| {
+        if depth > 3 || !node.is_object() {
+            return false;
+        }
+        if matches!(node["k"].as_str(), Some("step" | "item")) {
+            *has_step = true;
+            if node["d"].as_bool() != Some(true) {
+                return false;
+            }
+        }
+        node.get("c")
+            .is_none_or(|children| completed_nodes(children, depth + 1, has_step))
+    })
+}
+
 pub(crate) fn set_step_done(st: &Store, id: i64, stamp: i64, step: &str, done: bool) -> Result<()> {
     let tx = st.conn.unchecked_transaction()?;
     let note = st.note(id)?.ok_or_else(|| anyhow!("Заметка удалена"))?;
