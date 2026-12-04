@@ -277,13 +277,16 @@ function revealMatch(note) {
   input.scrollTop = Math.max(0, anchor.offsetTop - input.clientHeight / 3);
   measure.remove();
 }
-async function newNote() {
-  if (!(await leaveEditor())) return;
+async function newNote({ body = "", fromSystem = false } = {}) {
+  if (!(await leaveEditor())) return false;
   ++openGeneration;
   S.searchReturn = null;
-  S.draft = { id: null, title: "", body: "", reminder: 0, repeat: 0, lead: -1, images: [], folder: S.folder || 0 };
+  S.draft = { id: null, title: "", body, reminder: 0, repeat: 0, lead: -1, images: [], folder: fromSystem ? 0 : S.folder || 0 };
+  if (fromSystem) { S.view = "notes"; showView(); }
   S.dirty = false; renderEditor(); renderList();
+  if (body) markDirty();
   setTimeout(() => { const t = $("#e-body"); if (t) t.focus(); }, 0);
+  return true;
 }
 async function deckMenu(item) {
   if (!await leaveEditor()) return;
@@ -1161,7 +1164,7 @@ function splitImages(body) {
   return { text, names };
 }
 async function goNote(id) {
-  S.view = "notes"; showView(); await reload(); openNote(id);
+  S.view = "notes"; showView(); await reload(); return openNote(id);
 }
 function thumbs(names) {
   const box = el("div", { class: "imgs" });
@@ -1937,6 +1940,7 @@ async function renderSettings() {
   } });
   root.append(backup, el("button", { class: "secondary", text: "Импорт заметок из JSON", onclick: () => backup.click() }));
   if (tauri?.core) root.append(updateSettings());
+  root.append(el("button", { class: "secondary", text: "История изменений", onclick: () => showChangelog().catch(fail) }));
   root.append(el("h2", { text: "Горячие клавиши" }), el("div", { class: "keys" }, HOTKEYS.map(([k, t]) => el("div", { class: "key-row" }, el("kbd", { text: k }), el("span", { text: t })))));
   root.append(el("div", { class: "note", style: "margin-top:24px", text: "Мимоходом 0.11.11.9 для компьютера. Заметки, папки, картинки, чаты и стопки обмениваются с телефоном." }));
 }
@@ -1986,22 +1990,51 @@ async function globalSort() {
 }
 let desktopUpdate = null;
 let updateCheck = null;
+let updateCheckError = "";
+let updateDownload = null;
+
+async function showChangelog() {
+  const text = await rpc("desktop_changelog");
+  const entries = el("div", { class: "changelog" });
+  let list = null;
+  for (const line of text.split(/\r?\n/)) {
+    if (line.startsWith("- ")) {
+      if (!list) { list = el("ul"); entries.append(list); }
+      list.append(el("li", { text: line.slice(2).replace(/\[([^\]]+)\]\([^)]+\)/g, "$1") }));
+    } else {
+      list = null;
+      if (line.startsWith("## ")) entries.append(el("h4", { text: line.slice(3) }));
+      else if (line.startsWith("### ")) entries.append(el("h5", { text: line.slice(4) }));
+      else if (line && !line.startsWith("# ")) entries.append(el("p", { text: line }));
+    }
+  }
+  await modal(close => [el("h3", { text: "История изменений" }), entries,
+    el("div", { class: "btns" }, el("button", { class: "secondary", text: "Закрыть", onclick: () => close(null) }))]);
+}
+
+function repaintUpdateSettings() {
+  $("#desktop-updates")?.replaceWith(updateSettings());
+}
 
 function checkDesktopUpdate() {
   if (!updateCheck) {
+    updateCheckError = "";
     updateCheck = tauri.core.invoke("check_update").then(result => {
       desktopUpdate = result;
+      if (updateDownload?.version !== result.version && !updateDownload?.busy) updateDownload = null;
       $("#update-available").classList.toggle("hidden", result.status !== "available");
-      $("#desktop-updates")?.replaceWith(updateSettings());
-    }).finally(() => { updateCheck = null; });
+    }).catch(error => {
+      updateCheckError = "Не удалось проверить обновления. " + String(error);
+      throw error;
+    }).finally(() => { updateCheck = null; repaintUpdateSettings(); });
   }
   return updateCheck;
 }
 
 function updateSettings() {
-  const status = el("p", { class: "note", text: desktopUpdate?.status === "current" ? "Установлена последняя версия."
-    : desktopUpdate?.status === "unconfigured" ? "Для этой сборки канал обновлений не настроен." : "" });
-  const check = el("button", { class: "secondary", text: "Проверить обновления", onclick: async () => {
+  const status = el("p", { class: "note", text: updateCheckError || (desktopUpdate?.status === "current" ? "Установлена последняя версия."
+    : desktopUpdate?.status === "unconfigured" ? "Для этой сборки канал обновлений не настроен." : "") });
+  const check = el("button", { class: "secondary", text: "Проверить обновления", disabled: !!updateDownload?.busy, onclick: async () => {
     check.disabled = true;
     status.textContent = "Проверяем обновления…";
     try { await checkDesktopUpdate(); }
@@ -2013,10 +2046,54 @@ function updateSettings() {
     const update = desktopUpdate;
     const version = update.version.replace("-", ".");
     section.append(el("p", { text: "Доступна версия " + version }),
-      update.notes ? el("p", { class: "note", style: "white-space:pre-wrap", text: update.notes }) : null,
-      el("button", { class: "primary", text: "Установить обновление", onclick: () => installDesktopUpdate(update).catch(fail) }));
+      update.notes ? el("p", { class: "note", style: "white-space:pre-wrap", text: update.notes }) : null);
+    const download = updateDownload?.version === update.version ? updateDownload : null;
+    if (update.ready) {
+      section.append(el("p", { class: "note", text: "Подпись проверена. Пакет готов к установке до выхода из приложения." }),
+        el("button", { class: "primary", text: "Установить обновление", onclick: () => installDesktopUpdate(update).catch(fail) }));
+    } else if (download?.busy) {
+      section.append(el("progress", { "aria-label": "Загрузка обновления", max: download.total || 1,
+        value: download.total ? download.received : null }),
+        el("p", { class: "note", role: "status", text: downloadProgress(download) }));
+    } else {
+      if (download?.error) section.append(el("p", { class: "chat-error", text: download.error }));
+      section.append(el("button", { class: "primary", text: download?.error ? "Повторить загрузку" : "Скачать обновление",
+        disabled: !!updateCheck, onclick: () => downloadDesktopUpdate(update) }));
+    }
   }
   return section;
+}
+
+function downloadProgress(download) {
+  if (download.verifying) return "Проверяем подпись пакета…";
+  const mb = bytes => (bytes / 1048576).toLocaleString("ru-RU", { maximumFractionDigits: 1 }) + " МБ";
+  if (!download.total) return download.received ? "Загружено " + mb(download.received) : "Подключаемся к каналу обновлений…";
+  const percent = Math.min(100, Math.floor(100 * download.received / download.total));
+  return percent + "% · " + mb(download.received) + " из " + mb(download.total);
+}
+
+async function downloadDesktopUpdate(update) {
+  if (updateDownload?.busy) return;
+  const state = { version: update.version, busy: true, received: 0 };
+  updateDownload = state;
+  repaintUpdateSettings();
+  try {
+    const progress = new tauri.core.Channel();
+    progress.onmessage = data => {
+      if (!state.busy) return;
+      Object.assign(state, data);
+      const bar = $("#desktop-updates progress");
+      if (bar && state.total) { bar.max = state.total; bar.value = state.received; }
+      const label = $("#desktop-updates [role=status]");
+      if (label) label.textContent = downloadProgress(state);
+    };
+    desktopUpdate = await tauri.core.invoke("download_update", { version: update.version, progress });
+  } catch (error) {
+    state.error = "Не удалось скачать обновление. " + String(error);
+  } finally {
+    state.busy = false;
+    repaintUpdateSettings();
+  }
 }
 
 async function installDesktopUpdate(update) {
@@ -2025,7 +2102,7 @@ async function installDesktopUpdate(update) {
   if (!(await leaveEditor())) return;
   S.installingUpdate = true;
   const progress = el("dialog", { oncancel: event => event.preventDefault() },
-    el("p", { role: "status", text: "Скачиваем и проверяем обновление…" }));
+    el("p", { role: "status", text: "Устанавливаем проверенное обновление…" }));
   document.body.append(progress);
   try {
     progress.showModal();
@@ -2089,6 +2166,11 @@ async function renderReminderSettings(root) {
     c.checked = on; return el("div", { class: "row" }, el("label", { class: "toggle" }, c, label));
   };
   root.append(mk("Показывать уведомления о напоминаниях", popup, (v) => rpc("setting_set", { key: "reminder.popup", value: v ? "1" : "0" })));
+  root.append(mk("Утренняя сводка", (await get("digest.enabled")) === "1",
+    v => rpc("setting_set", { key: "digest.enabled", value: v ? "1" : "0" })));
+  const digestTime = el("input", { class: "field", type: "time", value: (await get("digest.time")) || "08:00",
+    onchange: e => { if (e.target.value) rpc("setting_set", { key: "digest.time", value: e.target.value }).catch(fail); } });
+  root.append(el("label", { class: "row" }, "Время сводки по часам компьютера", digestTime));
   const sel = el("select", { class: "field", onchange: (e) => rpc("setting_set", { key: "reminder.lead", value: e.target.value }).catch(fail) },
     LEADS.filter(([v]) => v !== "-1").map(([v, t]) => el("option", { value: v, text: t })));
   sel.value = lead; if (sel.value !== lead) sel.value = "0";
@@ -2222,6 +2304,48 @@ function onHotkey(e) {
 }
 
 // ---------- запуск ----------
+let handlingSystemAction = false;
+let systemActionRequested = false;
+async function handleSystemAction() {
+  systemActionRequested = true;
+  if (handlingSystemAction) return;
+  handlingSystemAction = true;
+  try {
+    for (;;) {
+      systemActionRequested = false;
+      const action = await tauri.core.invoke("take_system_action");
+      if (!action) {
+        if (systemActionRequested) continue;
+        break;
+      }
+      try {
+        if (S.modalClose || S.editorBusy || S.addingImages) {
+          toast("Закройте диалог или дождитесь сохранения и повторите действие", true);
+          continue;
+        }
+        if (action === "new_note") {
+          await newNote({ fromSystem: true });
+        } else if (action === "clipboard") {
+          const data = await tauri.core.invoke("clipboard_note");
+          if (await newNote({ body: data.body, fromSystem: true }) && data.image) {
+            await editorAction(async () => {
+              S.draft.images.push(await rpc("image_add", { data: data.image }));
+              markDirty();
+              renderEditor();
+            });
+          }
+        } else if (action === "nearest") {
+          const id = await rpc("nearest_reminder");
+          if (id) await goNote(id);
+          else toast("Ближайших напоминаний нет");
+        } else if (action === "today" && await leaveEditor()) {
+          S.view = "today"; showView();
+        }
+      } catch (error) { fail(error); }
+    }
+  } finally { handlingSystemAction = false; }
+}
+
 function showView() {
   for (const v of ["notes", "today", "calendar", "chat", "assistant", "settings"]) $("#view-" + v).classList.toggle("hidden", S.view !== v);
   renderSide();
@@ -2256,7 +2380,7 @@ async function init() {
     if (!(await leaveEditor())) return;
     S.view = b.dataset.view; showView();
   });
-  $("#new-note").addEventListener("click", newNote);
+  $("#new-note").addEventListener("click", () => newNote());
   $("#global-sort").addEventListener("click", () => globalSort().catch(fail));
   watchVideo();
   $("#new-chat").addEventListener("click", () => newChat());
@@ -2294,5 +2418,9 @@ async function init() {
   }
   showView(); await reload(); renderEditor(); await pollSync();
   setInterval(pollSync, 3000);
+  if (tauri?.event) {
+    await tauri.event.listen("system-action", () => handleSystemAction().catch(fail));
+    await handleSystemAction();
+  }
 }
 init().catch(fail);

@@ -99,6 +99,7 @@ pub fn sync_all_async(app: &Arc<App>, force: bool) {
 
 pub fn dispatch(app: &Arc<App>, cmd: &str, args: Value) -> Result<Value> {
     match cmd {
+        "desktop_changelog" => Ok(json!(include_str!("../../CHANGELOG.md"))),
         // ---------- заметки ----------
         "notes" => {
             let q = s(&args, "query");
@@ -125,22 +126,7 @@ pub fn dispatch(app: &Arc<App>, cmd: &str, args: Value) -> Result<Value> {
         }
         "today" => {
             let st = app.store.lock().unwrap();
-            let mut events = reminders::calendar(&st, i(&args,"from"), i(&args,"to"), &chrono::Local)?;
-            let mut visible = Vec::new();
-            for event in events.drain(..) {
-                if st.ai_allowed(event["id"].as_i64().unwrap_or(0))? { visible.push(event); }
-            }
-            let mut plans = st.conn.prepare("SELECT id,title,plan,sync_ts FROM notes WHERE plan<>'' AND coalesce(trashed,0)=0
-                AND folder NOT IN (SELECT id FROM folders WHERE incognito=1)")?;
-            let rows = plans.query_map([], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?)))?;
-            for row in rows {
-                let (id, title, raw, stamp) = row?;
-                if let Ok(plan) = serde_json::from_str::<Value>(&raw) {
-                    add_day_steps(&mut visible,id,&title,stamp,&plan["nodes"],i(&args,"from"),i(&args,"to"));
-                }
-            }
-            visible.sort_by_key(|e| e["at"].as_i64());
-            Ok(Value::Array(visible))
+            Ok(Value::Array(crate::today::events(&st, i(&args,"from"), i(&args,"to"), &chrono::Local)?))
         }
         "today_step_done" => {
             let st = app.store.lock().unwrap();
@@ -309,6 +295,7 @@ pub fn dispatch(app: &Arc<App>, cmd: &str, args: Value) -> Result<Value> {
             Ok(json!(true))
         }
         "calendar" => Ok(Value::Array(reminders::local_calendar(app, i(&args, "from"), i(&args, "to"))?)),
+        "nearest_reminder" => Ok(json!(reminders::nearest(&app.store.lock().unwrap(), now_ms(), &chrono::Local)?)),
         "move_note" => {
             app.store.lock().unwrap().move_note(i(&args, "id"), i(&args, "folder"))?;
             Ok(json!(true))
@@ -775,19 +762,6 @@ pub fn dispatch(app: &Arc<App>, cmd: &str, args: Value) -> Result<Value> {
             Ok(json!(true))
         }
         other => Err(anyhow!("Неизвестная команда: {}", other)),
-    }
-}
-
-/// Заметка для интерфейса: поля ядра плюс предложение напоминания и сведения о стопке.
-fn add_day_steps(out: &mut Vec<Value>, id: i64, title: &str, stamp: i64, nodes: &Value, from: i64, to: i64) {
-    for node in nodes.as_array().into_iter().flatten() {
-        let at = node["at"].as_i64().unwrap_or(0);
-        if matches!(node["k"].as_str(),Some("step" | "item" | "time")) && node["d"] != true && at>=from && at<to {
-            let checkable = matches!(node["k"].as_str(),Some("step" | "item"));
-            out.push(json!({"id":id,"title":title,"at":at,"step":node["t"],"stamp":stamp,
-                "stepId": if checkable { &node["id"] } else { &Value::Null }}));
-        }
-        add_day_steps(out,id,title,stamp,&node["c"],from,to);
     }
 }
 

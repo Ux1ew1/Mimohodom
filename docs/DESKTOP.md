@@ -11,6 +11,13 @@
 - Чат по заметке предлагает правку, которую пользователь применяет отдельно. Команды переноса в папку и добавления дат показывают предпросмотр с выбором записей. Изменения применяются одной транзакцией и доступны для отмены из сообщения в течение суток. Черновики команд и данные отмены остаются на исходном компьютере.
 - Windows x64 собирается в NSIS. CI настроен на универсальный DMG для Intel и Apple Silicon. Результаты проверок приведены в [VERIFICATION.md](../VERIFICATION.md).
 
+## Календарь и системные действия настольного плана
+
+- Утренняя сводка включается в настройках напоминаний. По умолчанию выбрано 08:00 по часам компьютера. Пока приложение запущено, оно показывает одну тихую сводку за местный день при наличии предстоящих событий или шагов плана. После сна сводка учитывает задачи, которые ещё предстоят. Ручная ИИ-сводка запускается отдельно на экране «Сегодня».
+- Меню значка в трее Windows или строке меню macOS открывает «Сегодня», ближайшее напоминание и новые заметки. Пункт «Заметка из буфера обмена» переносит скопированный текст, изображение или один файл TXT, MD, JPG или PNG в черновик.
+- Для прямого приёма через системное меню «Поделиться» у Windows есть Share Target с package identity, включая вариант с отдельным пакетом идентификации для Win32. У macOS есть отдельное Share Extension в составе приложения. В текущей поставке эту задачу выполняет меню значка с импортом из буфера. [Windows Share](https://learn.microsoft.com/en-us/windows/apps/develop/windows-integration/integrate-sharesheet-receive) · [Apple Share Extension](https://developer.apple.com/library/archive/documentation/General/Conceptual/ExtensibilityPG/Share.html)
+- Для внешнего календаря на macOS 14 и новее EventKit поддерживает отдельные разрешения на запись и полный доступ. Sandboxed-приложению также требуется право на календарь. На Windows Appointments API работает через зарегистрированного поставщика календаря и декларирует возможность `appointmentsSystem`. Доступ из текущей NSIS-сборки Windows и выдача разрешений установленной сборке macOS остаются предметом проверки. [Apple EventKit](https://developer.apple.com/documentation/technotes/tn3152-migrating-to-the-latest-calendar-access-levels) · [Права macOS](https://developer.apple.com/documentation/eventkit/accessing-the-event-store) · [Microsoft Appointments](https://learn.microsoft.com/en-us/uwp/api/windows.applicationmodel.appointments.appointmentmanager?view=winrt-28000)
+
 ## Решения
 
 - **Стек:** Tauri 2. Ядро на Rust, интерфейс на HTML/JS/CSS без сборщика. Один набор исходников для Windows и macOS.

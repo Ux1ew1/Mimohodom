@@ -39,13 +39,14 @@ const REPEAT_YEARLY: i64 = 4;
 /// Что показать пользователю: готовое содержимое уведомления.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Notice {
-    /// Номер заметки (0 — проверочное уведомление).
+    /// Номер заметки (0 — сводка или проверочное уведомление).
     pub id: i64,
     pub title: String,
     pub text: String,
     pub reminder: i64,
     pub snoozed: bool,
     pub urgent: bool,
+    pub silent: bool,
 }
 
 // ---------- чистые правила ----------
@@ -84,7 +85,7 @@ pub fn advance_due(reminder: i64, now: i64) -> bool {
 
 /// Приводит «местное» время к моменту: при неоднозначности (перевод часов назад) берёт более раннее,
 /// при пропуске (перевод вперёд) сдвигает на час.
-fn resolve<Tz: TimeZone>(tz: &Tz, n: NaiveDateTime) -> Option<DateTime<Tz>> {
+pub(crate) fn resolve<Tz: TimeZone>(tz: &Tz, n: NaiveDateTime) -> Option<DateTime<Tz>> {
     match tz.from_local_datetime(&n) {
         LocalResult::Single(d) => Some(d),
         LocalResult::Ambiguous(a, _) => Some(a),
@@ -236,7 +237,7 @@ fn notice<Tz: TimeZone>(n: &Note, event: i64, now: i64, snoozed: bool, tz: &Tz) 
     let line = event_line(event, now, snoozed, tz);
     let body = snippet(&n.body);
     let title = if n.title.trim().is_empty() { "Напоминание".to_string() } else { n.title.clone() };
-    Notice { id: n.id, title, text: if body.is_empty() || body == n.title { line } else { format!("{}\n{}", line, body) }, reminder: event, snoozed, urgent: false }
+    Notice { id: n.id, title, text: if body.is_empty() || body == n.title { line } else { format!("{}\n{}", line, body) }, reminder: event, snoozed, urgent: false, silent: false }
 }
 
 // ---------- состояние в настройках ----------
@@ -549,14 +550,23 @@ fn local() -> chrono::Local {
 
 /// Раз в `TICK_SECS`: проверяет напоминания и кладёт уведомления в очередь оболочки.
 pub fn tick(app: &Arc<App>) {
-    let found = {
+    let now = now_ms();
+    let (due, digest) = {
         let st = app.store.lock().unwrap();
-        run_due(&st, now_ms(), &local())
+        let digest = crate::today::morning(&st, now, &local());
+        (run_due(&st, now, &local()), digest)
     };
-    match found {
+    match due {
         Ok(list) if !list.is_empty() => push_outbox(app, list),
         Ok(_) => {}
         Err(e) => app.set_status(&format!("Напоминания: {}", e)),
+    }
+    match digest {
+        Ok(Some((title, text))) => push_outbox(app, vec![Notice {
+            id: 0, title, text, reminder: now, snoozed: false, urgent: false, silent: true,
+        }]),
+        Ok(None) => {}
+        Err(e) => app.set_status(&format!("Утренняя сводка: {}", e)),
     }
 }
 
@@ -578,7 +588,9 @@ pub fn take_popups(app: &Arc<App>) -> Vec<Notice> {
     let urgent = st.setting("urgent.enabled").as_deref() == Some("1");
     let now = now_ms();
     list.into_iter().filter(|notice| {
-        if notice.id == 0 { return true; }
+        if notice.id == 0 {
+            return !notice.silent || st.setting("digest.enabled").as_deref() == Some("1");
+        }
         let Some(note) = st.note(notice.id).ok().flatten() else { return false; };
         if note.important_done || st.is_trashed(note.id).unwrap_or(true) { return false; }
         if notice.urgent {
@@ -601,9 +613,27 @@ pub fn local_calendar(app: &Arc<App>, from: i64, to: i64) -> Result<Vec<Value>> 
     calendar(&app.store.lock().unwrap(), from, to, &local())
 }
 
+pub(crate) fn nearest<Tz: TimeZone>(st: &Store, now: i64, tz: &Tz) -> Result<Option<i64>> {
+    let mut nearest: Option<(i64, i64)> = None;
+    for note in st.reminder_notes(now)? {
+        if !st.ai_allowed(note.id)? { continue; }
+        let at = if note.repeat == 5 {
+            listed_times(st, &note)?.into_iter().find(|at| *at >= now).unwrap_or(0)
+        } else if note.reminder >= now {
+            note.reminder
+        } else {
+            next_occurrence(note.reminder, note.repeat, now, tz)
+        };
+        if at >= now && nearest.is_none_or(|(time, _)| at < time) {
+            nearest = Some((at, note.id));
+        }
+    }
+    Ok(nearest.map(|(_, id)| id))
+}
+
 /// Проверочное уведомление из настроек.
 pub fn test_notice() -> Notice {
-    Notice { id: 0, title: "Проверочное уведомление".into(), text: "Так будут приходить напоминания.".into(), reminder: 0, snoozed: false, urgent: false }
+    Notice { id: 0, title: "Проверочное уведомление".into(), text: "Так будут приходить напоминания.".into(), reminder: 0, snoozed: false, urgent: false, silent: false }
 }
 
 #[cfg(test)]
@@ -617,6 +647,26 @@ mod tests {
     }
     fn at(y: i32, m: u32, d: u32, h: u32, mi: u32) -> i64 {
         Utc.with_ymd_and_hms(y, m, d, h, mi, 0).unwrap().timestamp_millis()
+    }
+
+    #[test]
+    fn nearest_projects_repeats_and_excludes_private_and_done_notes() {
+        let st = Store::open_memory().unwrap();
+        let private = st.create_folder("Приватные", false).unwrap();
+        st.set_folder_incognito(private, true).unwrap();
+        let now = at(2026, 12, 4, 8, 0);
+        let private_note = st.save_note(&SaveInput { title: "Приватная".into(),
+            reminder: now + 60_000, folder: Some(private), ..Default::default() }).unwrap();
+        let done = st.save_note(&SaveInput { title: "Выполнено".into(),
+            reminder: now + 120_000, ..Default::default() }).unwrap();
+        st.write_importance(done.id, Some(true), Some(true), None).unwrap();
+        assert_eq!(nearest(&st, now, &Utc).unwrap(), None);
+        assert!(!st.ai_allowed(private_note.id).unwrap());
+        let repeat = st.save_note(&SaveInput { title: "Ежедневное".into(),
+            reminder: at(2026, 12, 3, 9, 0), repeat: 1, ..Default::default() }).unwrap();
+        st.save_note(&SaveInput { title: "На завтра".into(),
+            reminder: at(2026, 12, 5, 8, 0), ..Default::default() }).unwrap();
+        assert_eq!(nearest(&st, now, &Utc).unwrap(), Some(repeat.id));
     }
 
     #[test]

@@ -14,3 +14,4 @@ mod search;
 mod semantic;
 pub mod store;
 pub mod sync;
+mod today;

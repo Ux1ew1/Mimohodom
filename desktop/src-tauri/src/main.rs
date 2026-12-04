@@ -11,6 +11,7 @@ use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_notification::NotificationExt;
 
 mod updates;
+mod system_actions;
 
 /// Единая команда интерфейса: вся логика — в `mimo_core::api::dispatch`.
 #[tauri::command]
@@ -46,17 +47,25 @@ fn show_main(app: &AppHandle) {
     }
 }
 
-/// Значок в трее: левая кнопка открывает окно, меню — «Открыть» и «Выйти».
+/// Значок в трее. Левая кнопка открывает окно.
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Открыть Мимоходом", true, None::<&str>)?;
+    let today = MenuItem::with_id(app, "today", "Сегодня", true, None::<&str>)?;
+    let nearest = MenuItem::with_id(app, "nearest", "Ближайшее напоминание", true, None::<&str>)?;
+    let new_note = MenuItem::with_id(app, "new_note", "Новая заметка", true, None::<&str>)?;
+    let clipboard = MenuItem::with_id(app, "clipboard", "Заметка из буфера обмена", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Выйти", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &today, &nearest, &new_note, &clipboard, &quit])?;
     let mut tray = TrayIconBuilder::with_id("main")
         .tooltip("Мимоходом")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => show_main(app),
+            "today" => system_actions::request(app, "today"),
+            "nearest" => system_actions::request(app, "nearest"),
+            "new_note" => system_actions::request(app, "new_note"),
+            "clipboard" => system_actions::request(app, "clipboard"),
             "quit" => app.exit(0),
             _ => {}
         })
@@ -77,7 +86,7 @@ fn spawn_notifier(app: AppHandle, core: Arc<App>) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(2));
         for n in reminders::take_popups(&core) {
-            // Если система не показала уведомление, причина видна в настройках напоминаний.
+            // Без явного звука desktop-адаптер показывает уведомление тихо.
             let shown = app.notification().builder().title(n.title).body(n.text).show();
             let st = core.store.lock().unwrap();
             match shown {
@@ -100,7 +109,8 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(updates::InstallLock::default())
+        .manage(updates::UpdateState::default())
+        .manage(system_actions::PendingAction::default())
         .setup(|app| {
             // MIMO_DATA_DIR — отдельная папка данных для проверок, чтобы не трогать настоящую базу.
             let dir = match std::env::var_os("MIMO_DATA_DIR") {
@@ -142,7 +152,8 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            rpc, autostart_get, autostart_set, updates::check_update, updates::install_update
+            rpc, autostart_get, autostart_set, updates::check_update, updates::download_update,
+            updates::install_update, system_actions::take_system_action, system_actions::clipboard_note
         ])
         .run(tauri::generate_context!())
         .expect("не удалось запустить «Мимоходом»");
