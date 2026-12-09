@@ -12,6 +12,8 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -28,6 +30,8 @@ public final class PeerSync {
   private static final String STATUS = "peerSyncStatus", LAST = "peerSyncLast";
   static final long AUTO_INTERVAL_MS = 15_000;
   private static final AtomicBoolean FOREGROUND_QUEUED = new AtomicBoolean();
+  private static final Set<String> STARTUP_QUEUED = ConcurrentHashMap.newKeySet();
+  private static SyncStartup startup;
   private static long lastAttempt = -AUTO_INTERVAL_MS;
   private static volatile Runnable listener;
   private static volatile boolean running, lastChanged;
@@ -102,9 +106,47 @@ public final class PeerSync {
   static void configureBackground(Context context, boolean flush) {
     Context app = context.getApplicationContext();
     WORKER.execute(() -> {
-      boolean paired = !peers(app).isEmpty();
-      PeerSyncJob.configure(app, paired);
-      if (paired && flush) PeerSyncJob.enqueue(app);
+      try (Store db = new Store(app)) {
+        if (configure(app, new SqliteSyncStore(db)) && flush) PeerSyncJob.enqueue(app);
+      }
+    });
+  }
+
+  /** Вызывается только из WORKER при открытии приложения и изменении списка устройств. */
+  private static boolean configure(Context app, SqliteSyncStore store) {
+    List<SyncStore.Peer> peers = store.peers();
+    PeerSyncJob.configure(app, !peers.isEmpty());
+    if (peers.isEmpty()) {
+      if (startup != null) startup.close();
+      startup = null;
+      return false;
+    }
+    if (startup == null || startup.isClosed()) {
+      try {
+        SyncStartup receiver = new SyncStartup(store.deviceId());
+        receiver.updatePeers(peers);
+        startup = receiver;
+        new Thread(
+                () -> receiver.listen((device, host) -> onDesktopStartup(app, device, host)),
+                "sync-startup")
+            .start();
+      } catch (IOException e) {
+        android.util.Log.w("PeerSync", "Could not listen for desktop startup", e);
+      }
+    } else {
+      startup.updatePeers(peers);
+    }
+    return true;
+  }
+
+  private static void onDesktopStartup(Context app, String device, String host) {
+    if (!STARTUP_QUEUED.add(device)) return;
+    WORKER.execute(() -> {
+      try {
+        run(app, device, host);
+      } finally {
+        STARTUP_QUEUED.remove(device);
+      }
     });
   }
 
@@ -112,7 +154,7 @@ public final class PeerSync {
     long now = SystemClock.elapsedRealtime();
     if (!force && now - lastAttempt < AUTO_INTERVAL_MS - 1_000) return false;
     lastAttempt = now;
-    return run(app, null).startsWith("!");
+    return run(app, null, null).startsWith("!");
   }
 
   /**
@@ -143,12 +185,12 @@ public final class PeerSync {
             peer.secret = parsed.secret;
             peer.hosts = new ArrayList<>(parsed.hosts);
             store.savePeer(peer);
-            String result = run(app, parsed.device);
+            String result = run(app, parsed.device, null);
             if (store.peer(parsed.device) != null && result.startsWith("!")) {
               store.deletePeer(parsed.device);
               done.accept(result.substring(1));
             } else {
-              PeerSyncJob.configure(app, true);
+              configure(app, store);
               done.accept(result);
             }
           }
@@ -161,16 +203,16 @@ public final class PeerSync {
       try (Store db = new Store(app)) {
         SqliteSyncStore sync = new SqliteSyncStore(db);
         sync.deletePeer(device);
-        PeerSyncJob.configure(app, !sync.peers().isEmpty());
+        configure(app, sync);
       }
     });
   }
 
   /**
    * Возвращает итог для людей; текст, начинающийся с «!», — ошибка. {@code only} — обмен с одним
-   * узлом (при сопряжении), иначе со всеми.
+   * узлом (при сопряжении или сигнале запуска), иначе со всеми.
    */
-  private static synchronized String run(Context app, String only) {
+  private static synchronized String run(Context app, String only, String startupHost) {
     running = true;
     StringBuilder out = new StringBuilder();
     boolean failed = false, changed = false;
@@ -182,7 +224,7 @@ public final class PeerSync {
       for (SyncStore.Peer peer : store.peers()) {
         if (only != null && !only.equals(peer.device)) continue;
         try {
-          SyncClient.Report r = client.sync(peer.device);
+          SyncClient.Report r = client.sync(peer.device, startupHost);
           changed |= r.stats.applied > 0;
           removed.addAll(r.stats.removed);
           urgentCancelled.addAll(r.stats.urgentCancelled);

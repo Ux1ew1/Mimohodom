@@ -2,6 +2,8 @@ package app.fastnotes;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.Map;
 import org.json.JSONObject;
 
 /** Проверки чистых классов синхронизации: шифрование, код сопряжения, записи, чтение HTTP. */
@@ -33,6 +35,26 @@ public final class SyncTest {
     check(SyncCrypto.open(key, aad, bad) == null, "порча распознаётся");
     check(SyncCrypto.open(SyncCrypto.deriveKey(new byte[16]), aad, sealed) == null, "чужой ключ");
     check(SyncCrypto.open(key, aad, new byte[5]) == null, "короткие данные");
+
+    String desktop = "0123456789abcdef0123456789abcdef";
+    String phone = "fedcba9876543210fedcba9876543210";
+    long startupTime = 1_900_000_000_000L;
+    byte[] startup = HexFormat.of().parseHex(
+        "3031323334353637383961626364656630313233343536373839616263646566"
+            + "0101010101010101010101019f7f65a5fc40867e00fc11897682d3177b5696a6650676295313");
+    Map<String, byte[]> keys = Map.of(desktop, key);
+    SyncStartup.Request invite = SyncStartup.decode(startup, startup.length, phone, keys, startupTime);
+    check(invite != null && invite.device.equals(desktop)
+        && invite.port == 47616 && invite.timestamp == startupTime, "сигнал запуска прочитан");
+    check(SyncStartup.decode(startup, startup.length, desktop, keys, startupTime) == null,
+        "сигнал для другого телефона отклонён");
+    check(SyncStartup.decode(startup, startup.length, phone, Map.of(), startupTime) == null,
+        "несопряжённый компьютер отклонён");
+    check(SyncStartup.decode(startup, startup.length, phone, keys, startupTime + 120_001) == null,
+        "устаревший сигнал отклонён");
+    startup[startup.length - 1] ^= 1;
+    check(SyncStartup.decode(startup, startup.length, phone, keys, startupTime) == null,
+        "повреждённый сигнал отклонён");
 
     // Код сопряжения в том виде, как его строит Rust (percent-encode, base64url без =).
     String uri =

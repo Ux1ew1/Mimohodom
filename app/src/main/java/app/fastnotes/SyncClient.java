@@ -129,6 +129,11 @@ public final class SyncClient {
 
   /** Обмен с узлом. Блокирующий: вызывать не из главного потока. */
   public Report sync(String device) throws SyncException {
+    return sync(device, null);
+  }
+
+  /** Пробует адрес из подтверждённого сигнала о запуске, затем обычный список адресов. */
+  Report sync(String device, String startupHost) throws SyncException {
     SyncStore.Peer peer = store.peer(device);
     if (peer == null) throw new SyncException("Устройство не найдено", false);
     byte[] key = SyncCrypto.deriveKey(peer.secret);
@@ -143,6 +148,10 @@ public final class SyncClient {
     String lastError = "Устройство не найдено в сети";
     List<String> candidates = new ArrayList<>(peer.hosts);
     Collections.reverse(candidates); // последний удавшийся адрес хранится в конце
+    if (startupHost != null) {
+      candidates.remove(startupHost);
+      candidates.add(0, startupHost);
+    }
     boolean discovered = false;
     while (link == null) {
       for (String host : candidates) {

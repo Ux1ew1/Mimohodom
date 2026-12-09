@@ -26,17 +26,22 @@ pub fn sync_enabled(app: &Arc<App>) -> bool {
     app.store.lock().unwrap().setting("sync.enabled").as_deref() == Some("1")
 }
 
-/// Запускает сервер, если синхронизация включена в настройках (вызывать при старте приложения).
+/// Запускает сервер и фоновый обмен при старте приложения.
 pub fn start_background(app: &Arc<App>) {
     if sync_enabled(app) {
         let _ = server::start(app, server::default_port());
     }
     let app2 = app.clone();
-    std::thread::spawn(move || loop {
+    std::thread::spawn(move || {
         if sync_enabled(&app2) {
-            sync_all_async(&app2, false);
+            crate::sync::startup::announce(&app2);
         }
-        std::thread::sleep(std::time::Duration::from_secs(30));
+        loop {
+            if sync_enabled(&app2) {
+                sync_all_async(&app2, false);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
     });
     // Фоновый помощник: проверка заметок и вопросы о планах по расписанию.
     let app3 = app.clone();

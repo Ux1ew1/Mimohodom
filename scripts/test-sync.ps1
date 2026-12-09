@@ -8,7 +8,7 @@ New-Item -ItemType Directory -Force $out | Out-Null
 $src = "$projectRoot/app/src/main/java/app/fastnotes"
 $files = @(
   "$src/SyncCrypto.java", "$src/SyncRecord.java", "$src/SyncPairing.java", "$src/SyncStore.java",
-  "$src/MiniHttp.java", "$src/SyncClient.java",
+  "$src/MiniHttp.java", "$src/SyncClient.java", "$src/SyncStartup.java",
   "$projectRoot/tests/SyncTest.java", "$projectRoot/tests/SyncE2ETest.java"
 )
 & "$javaRoot/bin/javac.exe" -encoding UTF-8 -cp $json -d $out @files
