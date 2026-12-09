@@ -2,6 +2,7 @@
 <resources>
     <!-- Добавляйте новые выпуски сверху. Первый элемент выпуска — заголовок. -->
     <array name="changelog">
+        <item>@array/changelog_0_12_1</item>
         <item>@array/changelog_0_12_0</item>
         <item>@array/changelog_0_11_11</item>
         <item>@array/changelog_0_11_10</item>
@@ -16,6 +17,12 @@
         <item>@array/changelog_0_11_1</item>
         <item>@array/changelog_0_11_0</item>
     </array>
+
+    <string-array name="changelog_0_12_1">
+        <item>0.12.1 · Создание заметок по изображениям</item>
+        <item>Для анализа изображений приложение использует Gemini 3.5 Flash-Lite по умолчанию. Сохранённая настройка Gemini 2.5 Flash переключается на новую модель.</item>
+        <item>Если модель добавит пояснение вокруг готовой заметки, приложение извлечёт её из ответа. При ошибке 503 приложение сообщает о временной недоступности сервиса или модели.</item>
+    </string-array>
 
     <string-array name="changelog_0_12_0">
         <item>0.12.0 · Системный ассистент и ход обновления приложения</item>

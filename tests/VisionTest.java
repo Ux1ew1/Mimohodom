@@ -69,7 +69,11 @@ public final class VisionTest {
         manyParts.getJSONObject(3).getJSONObject("image_url").getString("url").endsWith("Qw=="),
         "Images keep their order");
     check(many.getInt("max_tokens") == 2000, "Several images get a larger answer cap");
-    check(Vision.DEFAULT_MODEL.startsWith("google/gemini"), "Default vision model set");
+    check(Vision.imageModel("").equals("google/gemini-3.5-flash-lite"), "New default vision model set");
+    check(Vision.imageModel(" google/gemini-2.5-flash ").equals(Vision.DEFAULT_MODEL),
+        "Saved retired model resolves to its supported replacement");
+    check(Vision.imageModel(" openai/gpt-4o-mini ").equals("openai/gpt-4o-mini"),
+        "Custom image model preserved");
     Vision.Result result = Vision.parse(answer("2026-11-07T18:00:00+03:00").toString(), now);
     check(result.title.equals("Встреча") && result.summary.contains("18:00"), "Note generated");
     check(

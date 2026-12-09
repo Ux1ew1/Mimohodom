@@ -13,8 +13,13 @@ public final class Vision {
     public JSONObject metadata = new JSONObject();
   }
 
-  /** Модель по умолчанию для картинок: хорошо читает текст на фото и скриншотах и недорога. */
-  public static final String DEFAULT_MODEL = "google/gemini-2.5-flash";
+  /** Модель Polza.AI по умолчанию для чтения изображений. */
+  public static final String DEFAULT_MODEL = "google/gemini-3.5-flash-lite";
+
+  static String imageModel(String saved) {
+    String model = saved.trim();
+    return model.isEmpty() || model.equals("google/gemini-2.5-flash") ? DEFAULT_MODEL : model;
+  }
 
   public static JSONObject payload(
       String model, String base64, String question, long now, ZoneId zone) throws Exception {

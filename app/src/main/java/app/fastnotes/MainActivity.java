@@ -8142,10 +8142,9 @@ public final class MainActivity extends Activity
         });
   }
 
-  /** Модель для картинок: из настройки; если пусто, Gemini 2.5 Flash (хорошо читает текст на фото). */
+  /** Модель для картинок из настроек с заменой выведенной из эксплуатации модели. */
   private String imageModel() {
-    String model = prefs.getString("imageModel", "").trim();
-    return model.isEmpty() ? Vision.DEFAULT_MODEL : model;
+    return Vision.imageModel(prefs.getString("imageModel", ""));
   }
 
   private String videoModel() {
@@ -9203,7 +9202,7 @@ public final class MainActivity extends Activity
     if (mode == MODE_POLZA) {
       secondary(content, "Модель для картинок");
       EditText imageField = input(Vision.DEFAULT_MODEL, false);
-      imageField.setText(prefs.getString("imageModel", ""));
+      if (!prefs.getString("imageModel", "").isBlank()) imageField.setText(imageModel());
       watch(
           imageField,
           () ->

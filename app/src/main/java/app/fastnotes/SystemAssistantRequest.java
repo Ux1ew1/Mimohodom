@@ -109,10 +109,10 @@ final class SystemAssistantRequest {
       return new Start(null, "Polza.AI получит вопрос, последние сообщения, приложенный снимок"
           + " и найденные фрагменты заметок. Запрос оплачивается с вашего баланса.", true);
     }
-    String imageModel = settings.getString("imageModel", "").trim();
+    String imageModel = Vision.imageModel(settings.getString("imageModel", ""));
     ChatRunner.Delivery delivery = ChatRunner.sendSaved(
         context, turn, key, model, ManagerAnalysis.answerTokens(settings.getInt("maxTokens", 0)),
-        imageModel.isEmpty() ? Vision.DEFAULT_MODEL : imageModel, completion);
+        imageModel, completion);
     return delivery == null
         ? new Start(null, "Запрос сохранён. Дождитесь завершения другого ответа и повторите.", false)
         : new Start(delivery, "", false);

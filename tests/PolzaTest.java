@@ -136,6 +136,16 @@ public final class PolzaTest {
       check(expected.getMessage().contains("балансе"), "Useful balance error");
     }
     check(requests == before + 1, "No automatic retry on paid request");
+    status = 503;
+    before = requests;
+    try {
+      Polza.request("chat/completions", "test-key", new JSONObject(), 180000);
+      throw new AssertionError("Expected service unavailable failure");
+    } catch (Polza.HttpFailure expected) {
+      check(expected.getMessage().contains("503") && expected.getMessage().contains("другую модель"),
+          "Service unavailable error offers changing the model");
+    }
+    check(requests == before + 1, "No automatic retry after HTTP 503");
     status = 200;
     reply = response("");
     int cacheSize = memory.cache.size();
