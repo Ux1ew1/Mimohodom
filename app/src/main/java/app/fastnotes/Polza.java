@@ -110,6 +110,12 @@ public final class Polza {
     return requestVersion("v1", path, key, body, readTimeoutMs);
   }
 
+  static final class HttpFailure extends IOException {
+    HttpFailure(String message) {
+      super(message);
+    }
+  }
+
   private static JSONObject requestVersion(
       String version, String path, String key, JSONObject body, int readTimeoutMs)
       throws Exception {
@@ -132,7 +138,7 @@ public final class Polza {
       }
       int status = c.getResponseCode();
       if (status < 200 || status >= 300)
-        throw new IOException(
+        throw new HttpFailure(
             switch (status) {
               case 401, 403 -> "Проверьте API-ключ и доступ к модели в настройках.";
               case 402 -> "Недостаточно средств на балансе Polza.AI.";

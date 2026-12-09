@@ -1,5 +1,6 @@
 package app.fastnotes;
 
+import java.io.IOException;
 import java.time.*;
 import java.util.*;
 import org.json.*;
@@ -46,10 +47,10 @@ public final class Vision {
             + " Если"
             + " дата/время неясны, событие прошло или отсутствует — null. Не назначай напоминание"
             + " сам. Относительные даты отсчитывай от явно указанной даты документа; если её нет,"
-            + " уточни в summary, не придумывай дату. Добавь metadata: search_title, summary (до"
-            + " 400 символов), aliases, topics, people, places, dates — массивы до 8 коротких строк"
-            + " каждый. Только сведения с изображения, без догадок; синонимы допустимы только для"
-            + " поиска.";
+            + " уточни в summary, не придумывай дату. Если остаётся место, добавь объект metadata:"
+            + " search_title и summary (до 400 символов) — строки; aliases, topics, people, places,"
+            + " dates — массивы до 8 коротких строк каждый. Только сведения с изображения, без"
+            + " догадок; синонимы допустимы только для поиска.";
     JSONArray content =
         new JSONArray()
             .put(
@@ -78,23 +79,42 @@ public final class Vision {
         .put("image_url", new JSONObject().put("url", "data:image/jpeg;base64," + base64));
   }
 
+  static Result parseResponse(JSONObject response, long now) throws Exception {
+    JSONArray choices = response.optJSONArray("choices");
+    JSONObject choice = choices == null ? null : choices.optJSONObject(0);
+    JSONObject message = choice == null ? null : choice.optJSONObject("message");
+    Object content = message == null ? null : message.opt("content");
+    try {
+      if (!(content instanceof String text) || text.trim().isEmpty())
+        throw new IOException(
+            "Модель вернула пустой ответ. Попробуйте другую модель для изображений.");
+      return parse(text, now);
+    } catch (IOException e) {
+      if (choice != null && "length".equals(choice.optString("finish_reason")))
+        throw new IOException("Ответ модели обрезан. Выберите другую модель для изображений.");
+      throw e;
+    }
+  }
+
   public static Result parse(String text, long now) throws Exception {
     String clean = text.trim();
-    if (clean.startsWith("```")) {
-      int first = clean.indexOf('\n'), last = clean.lastIndexOf("```");
-      if (first >= 0 && last > first) clean = clean.substring(first + 1, last).trim();
+    int open = clean.indexOf('{');
+    if (open < 0) throw invalidResponse();
+    JSONObject json;
+    try {
+      json = new JSONObject(new JSONTokener(clean.substring(open)));
+    } catch (JSONException e) {
+      throw invalidResponse();
     }
-    JSONObject json = new JSONObject(clean);
     Result result = new Result();
     result.metadata = Metadata.ai(json.optJSONObject("metadata"));
-    result.title = json.getString("title").trim();
-    result.summary = json.getString("summary").trim();
+    result.title = json.opt("title") instanceof String value ? value.trim() : "";
+    result.summary = json.opt("summary") instanceof String value ? value.trim() : "";
     if (result.title.isEmpty()
         || result.title.codePointCount(0, result.title.length()) > 80
         || result.summary.isEmpty()
         || result.summary.length() > 4000)
-      throw new java.io.IOException(
-          "Некорректный ответ модели. Выберите модель с поддержкой изображений.");
+      throw invalidResponse();
     Note synthetic = new Note(1, "", "", now, now, 0);
     JSONObject row =
         new JSONObject()
@@ -102,7 +122,7 @@ public final class Vision {
             .put("title", "")
             .put("reminder_at", json.opt("reminder_at"))
             .put("lead_minutes", json.opt("lead_minutes"))
-            .put("reason", json.optString("reason", ""));
+            .put("reason", json.opt("reason") instanceof String reason ? reason : "");
     Analysis.Result proposal =
         Analysis.parse(
                 new JSONObject().put("notes", new JSONArray().put(row)).toString(),
@@ -113,5 +133,10 @@ public final class Vision {
     result.reason = proposal.reason;
     result.lead = proposal.lead;
     return result;
+  }
+
+  private static IOException invalidResponse() {
+    return new IOException(
+        "Модель вернула заметку в неверном формате. Попробуйте другую модель для изображений.");
   }
 }

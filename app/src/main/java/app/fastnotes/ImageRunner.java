@@ -46,6 +46,8 @@ public final class ImageRunner {
                 describeTitle = result.title;
                 describeImage = image;
                 describeText = result.summary;
+              } catch (java.io.IOException e) {
+                error = e.getMessage();
               } catch (Exception e) {
                 error =
                     "Не удалось описать изображение. Проверьте интернет, баланс и поддержку"
@@ -94,11 +96,13 @@ public final class ImageRunner {
                   db.getWritableDatabase().endTransaction();
                 }
                 note = saved;
+              } catch (java.io.IOException e) {
+                error = e.getMessage();
+              } catch (android.database.sqlite.SQLiteException e) {
+                android.util.Log.e("ImageRunner", "Could not save note from image", e);
+                error = "Не удалось сохранить заметку по изображению.";
               } catch (Exception e) {
-                error =
-                    "Не удалось разобрать изображение. Проверьте интернет, баланс и поддержку"
-                        + " изображений выбранной моделью. Запрос мог быть оплачен; повтор —"
-                        + " вручную.";
+                error = "Не удалось обработать ответ модели. Запрос мог быть оплачен.";
               } finally {
                 running = false;
                 new Handler(Looper.getMainLooper())

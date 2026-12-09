@@ -86,12 +86,42 @@ public final class VisionTest {
         Vision.parse("```json\n" + answer(null) + "\n```", now).title.equals("Встреча"),
         "Fenced response supported");
     check(
+        Vision.parse("Заметка по изображению:\n```json\n" + answer(null) + "\n```\nГотово.", now)
+            .summary.equals("Встреча 7 ноября в 18:00."),
+        "A model explanation around the fenced note does not lose the result");
+    check(
+        Vision.parse("Вот заметка: " + answer(null) + "\n{конец}", now).title.equals("Встреча"),
+        "A model explanation around bare JSON is accepted");
+    JSONObject message = new JSONObject().put("content", answer(null).toString());
+    JSONObject choice = new JSONObject().put("message", message).put("finish_reason", "stop");
+    JSONObject response = new JSONObject().put("choices", new JSONArray().put(choice));
+    check(Vision.parseResponse(response, now).title.equals("Встреча"), "Completion parsed");
+    choice.put("finish_reason", "length");
+    check(Vision.parseResponse(response, now).title.equals("Встреча"), "Complete note retained");
+    message.put("content", "{\"title\":\"Встреча\",\"summary\":");
+    try {
+      Vision.parseResponse(response, now);
+      throw new AssertionError("Truncated completion accepted");
+    } catch (java.io.IOException expected) {
+      check(expected.getMessage().contains("обрезан"), "Truncated completion diagnosed");
+    }
+    choice.put("finish_reason", "stop");
+    message.put("content", JSONObject.NULL);
+    try {
+      Vision.parseResponse(response, now);
+      throw new AssertionError("Empty completion accepted");
+    } catch (java.io.IOException expected) {
+      check(expected.getMessage().contains("пустой"), "Empty completion diagnosed");
+    }
+    check(
         Vision.parse(answer("2026-11-07T18:00:00+03:00").put("reason", "").toString(), now).reminder
             == 0,
         "Reason required");
     for (JSONObject invalid :
         new JSONObject[] {
           answer(null).put("summary", ""),
+          answer(null).put("summary", JSONObject.NULL),
+          answer(null).put("title", 1),
           answer(null).put("summary", "x".repeat(4001)),
           answer(null).put("title", "x".repeat(81))
         }) {

@@ -272,25 +272,26 @@ public final class ImageFiles {
           "Локальная модель пока поддерживает только текст. Для картинок выберите Polza.AI в"
               + " настройках.");
     java.util.List<String> encoded = new java.util.ArrayList<>();
-    for (String name : ImageList.parse(image)) encoded.add(base64(c, name));
+    for (String name : ImageList.parse(image)) {
+      try {
+        encoded.add(base64(c, name));
+      } catch (IOException e) {
+        throw new IOException("Не удалось прочитать изображение. Проверьте вложение и попробуйте снова.");
+      }
+    }
     if (encoded.isEmpty()) throw new IOException("Нет изображения для анализа");
-    org.json.JSONObject response =
-        Polza.request(
-            "chat/completions",
-            key,
-            Vision.payload(
-                model,
-                encoded,
-                question,
-                System.currentTimeMillis(),
-                java.time.ZoneId.systemDefault()),
-            180000);
-    return Vision.parse(
-        response
-            .getJSONArray("choices")
-            .getJSONObject(0)
-            .getJSONObject("message")
-            .getString("content"),
-        System.currentTimeMillis());
+    org.json.JSONObject payload = Vision.payload(
+        model, encoded, question, System.currentTimeMillis(), java.time.ZoneId.systemDefault());
+    org.json.JSONObject response;
+    try {
+      response = Polza.request("chat/completions", key, payload, 180000);
+    } catch (Polza.HttpFailure e) {
+      throw e;
+    } catch (java.net.SocketTimeoutException e) {
+      throw new IOException("Polza.AI не ответил вовремя. Запрос мог быть оплачен.");
+    } catch (IOException | org.json.JSONException e) {
+      throw new IOException("Не удалось получить ответ от Polza.AI. Проверьте подключение.");
+    }
+    return Vision.parseResponse(response, System.currentTimeMillis());
   }
 }
