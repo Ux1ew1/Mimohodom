@@ -2372,6 +2372,7 @@ public final class MainActivity extends Activity
         editorSearch = null;
       }
     }
+    if (note != null && note.suggestion > 0) reminderSuggestionSection(note);
     if (id > 0) questionSection(id);
     if (id > 0) planSection(id);
     if (id > 0 && note != null && prefs.getBoolean("attentionPoints", false)) {
@@ -2388,81 +2389,6 @@ public final class MainActivity extends Activity
                 : "Внимание помощника: " + fresh.attention + " из " + AttentionPolicy.MAX);
       }
     }
-    if (note != null && note.suggestion > 0) {
-      long[] offered = ReminderBatch.offeredTimes(note.body, note.suggestion, note.suggestionTimes,
-          ZoneId.systemDefault(), System.currentTimeMillis());
-      gap(content, 12);
-      LinearLayout proposal = column();
-      pad(proposal, 14);
-      proposal.setBackground(shape(LIME, 12));
-      String proposed = "Предложение ИИ: ";
-      if (offered.length > 1) {
-        StringBuilder days = new StringBuilder();
-        java.time.ZoneId zone = ZoneId.systemDefault();
-        long nowMs = System.currentTimeMillis();
-        for (long at : offered) {
-          if (days.length() > 0) days.append('\n');
-          days.append(ReminderBatch.label(at, zone));
-          if (at <= nowMs) days.append(" · прошло");
-        }
-        proposed = proposed + ReminderPolicy.dateCount(offered.length) + ":\n" + days;
-      } else {
-        proposed = proposed + date(note.suggestion);
-      }
-      secondary(
-          proposal,
-          proposed
-              + suggestedLeadNote(note.suggestionLead)
-              + "\n"
-              + note.suggestionReason);
-      gap(proposal, 8);
-      proposal.addView(
-          button(
-              offered.length > 1 ? "Использовать даты" : "Использовать дату",
-              false,
-              () -> {
-                long now = System.currentTimeMillis();
-                long[] chosen = offered.length > 1 ? offered : new long[] {note.suggestion};
-                int ahead = 0;
-                for (long at : chosen) if (at > now) ahead++;
-                if (ahead == 0) {
-                  toast("Предложенное время уже прошло");
-                  return;
-                }
-                if (ahead < chosen.length) {
-                  // Пока предложение ждало, часть дат могла пройти: берём только будущие.
-                  long[] future = new long[ahead];
-                  int i = 0;
-                  for (long at : chosen) if (at > now) future[i++] = at;
-                  chosen = future;
-                }
-                if (note.suggestionLead >= 0) leadChoice = note.suggestionLead;
-                // Несколько дат становятся серией «по списку», одна — обычным напоминанием.
-                setEditorTimes(chosen);
-                // Баллы внимания: принятое предложение ИИ — сильный интерес (+2 без гейта).
-                store.attentionReward(id, 2);
-                if (Build.VERSION.SDK_INT >= 33
-                    && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-                        != PackageManager.PERMISSION_GRANTED)
-                  requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, 42);
-                toast(
-                    chosen.length > 1
-                        ? "Серия сохранится при выходе из заметки."
-                        : "Напоминание сохранится при выходе из заметки.");
-              }));
-      gap(proposal, 6);
-      proposal.addView(
-          button(
-              "Отклонить",
-              false,
-              () -> {
-                store.dismissSuggestion(id);
-                // Баллы внимания: отклонённое предложение — минус балл.
-                store.attentionAdjust(id, -1);
-                proposal.setVisibility(View.GONE);
-              }));
-      content.addView(proposal);
-    }
     editorActive = true;
     watch(titleField, this::stash);
     watch(bodyField, this::stash);
@@ -2477,6 +2403,77 @@ public final class MainActivity extends Activity
             getSystemService(InputMethodManager.class).showSoftInput(target, 0);
           });
     }
+  }
+
+  private void reminderSuggestionSection(Note note) {
+    long now = System.currentTimeMillis();
+    ZoneId zone = ZoneId.systemDefault();
+    long[] offered =
+        ReminderBatch.offeredTimes(note.body, note.suggestion, note.suggestionTimes, zone, now);
+    boolean series = offered.length > 1;
+    String title = series ? ReminderPolicy.dateCount(offered.length) : date(note.suggestion);
+    String timing = suggestedLeadNote(note.suggestionLead);
+    if (!series && note.suggestion <= now) timing = " · прошло" + timing;
+    SpannableString schedule = new SpannableString(title + timing);
+    schedule.setSpan(new StyleSpan(Typeface.BOLD), 0, title.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+
+    LinearLayout proposal = noteAssistantCard("Предложение ИИ");
+    LinearLayout dateRow = row();
+    dateRow.setGravity(Gravity.TOP);
+    ImageView calendar = new ImageView(this);
+    calendar.setImageDrawable(new Glyph("calendar", MUTED, 22));
+    calendar.setScaleType(ImageView.ScaleType.CENTER);
+    calendar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    dateRow.addView(calendar, new LinearLayout.LayoutParams(dp(24), dp(26)));
+    TextView when = text("", 16, INK);
+    when.setText(schedule);
+    LinearLayout.LayoutParams whenParams = new LinearLayout.LayoutParams(0, -2, 1);
+    whenParams.setMarginStart(dp(8));
+    dateRow.addView(when, whenParams);
+    proposal.addView(dateRow);
+    if (series) {
+      for (long at : offered) {
+        TextView day = text(ReminderBatch.label(at, zone) + (at <= now ? " · прошло" : ""), 15, INK);
+        day.setPaddingRelative(dp(32), dp(3), 0, 0);
+        proposal.addView(day);
+      }
+    }
+    if (!note.suggestionReason.trim().isEmpty()) {
+      gap(proposal, 8);
+      TextView reason = text(note.suggestionReason, 14, INK);
+      reason.setLineSpacing(dp(2), 1);
+      proposal.addView(reason);
+    }
+    gap(proposal, 16);
+    TextView accept = noteAssistantAction(
+        series ? "Использовать даты" : "Использовать дату", "calendar",
+        () -> applyReminderSuggestion(note, series ? offered : new long[] {note.suggestion}));
+    TextView dismiss = noteAssistantAction("Отклонить", null, () -> {
+      store.dismissSuggestion(note.id);
+      store.attentionAdjust(note.id, -1);
+      proposal.setVisibility(View.GONE);
+    });
+    proposal.addView(noteAssistantActions(accept, dismiss));
+    content.addView(proposal);
+  }
+
+  private void applyReminderSuggestion(Note note, long[] chosen) {
+    long now = System.currentTimeMillis();
+    long[] future = Arrays.stream(chosen).filter(at -> at > now).toArray();
+    if (future.length == 0) {
+      toast("Предложенное время уже прошло");
+      return;
+    }
+    if (note.suggestionLead >= 0) leadChoice = note.suggestionLead;
+    setEditorTimes(future);
+    store.attentionReward(note.id, 2);
+    if (Build.VERSION.SDK_INT >= 33
+        && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED)
+      requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, 42);
+    toast(future.length > 1
+        ? "Серия сохранится при выходе из заметки."
+        : "Напоминание сохранится при выходе из заметки.");
   }
 
   private void chooseEditorFolder() {
@@ -4474,57 +4471,66 @@ public final class MainActivity extends Activity
   /** Варианты ответа на уточняющий вопрос ИИ: выбранный запоминается и учитывается при проверке. */
   private void clarifyOptions(
       LinearLayout parent, JSONObject p, ManagerStore manager, Runnable after) {
+    clarifyOptions(parent, p, manager, after, false);
+  }
+
+  private void clarifyOptions(
+      LinearLayout parent, JSONObject p, ManagerStore manager, Runnable after, boolean inNote) {
     JSONArray options = p.optJSONArray("options");
     for (int i = 0; options != null && i < options.length(); i++) {
       String option = options.optString(i);
-      parent.addView(
-          button(
-              option,
-              false,
-              () -> {
-                boolean answered = manager.answerClarify(p.optLong("id"), option);
-                after.run();
-                if (answered) undoBar("Запомнил: " + option);
-                else toast("Запись уже изменилась");
-              }));
+      Runnable answer = () -> {
+        boolean answered = manager.answerClarify(p.optLong("id"), option);
+        after.run();
+        if (answered) undoBar("Запомнил: " + option);
+        else toast("Запись уже изменилась");
+      };
+      if (inNote) {
+        parent.addView(noteAssistantAction(option, "chat", answer), new LinearLayout.LayoutParams(-2, -2));
+      } else {
+        parent.addView(button(option, false, answer));
+      }
       gap(parent, 6);
     }
-    parent.addView(
-        button(
-            "Свой ответ",
-            options == null || options.length() == 0,
-            () -> {
-              EditText field = input("Ваш ответ", false);
-              field.setFilters(new InputFilter[] {new InputFilter.LengthFilter(300)});
-              LinearLayout box = column();
-              pad(box, 20);
-              box.addView(field);
-              Popup dialog =
-                  new Ask(this)
-                      .setTitle(p.optString("reason"))
-                      .setView(box)
-                      .setNegativeButton("Отмена", null)
-                      .setPositiveButton("Ответить", null)
-                      .create();
-              dialog.setOnShowListener(
-                  d ->
-                      dialog
-                          .getButton(DialogInterface.BUTTON_POSITIVE)
-                          .setOnClickListener(
-                              v -> {
-                                String answer = field.getText().toString().trim();
-                                if (answer.isEmpty()) {
-                                  field.setError("Напишите ответ");
-                                  return;
-                                }
-                                dialog.dismiss();
-                                boolean answered = manager.answerClarify(p.optLong("id"), answer);
-                                after.run();
-                                if (answered) undoBar("Запомнил: " + answer);
-                                else toast("Запись уже изменилась");
-                              }));
-              dialog.show();
-            }));
+    Runnable customAnswer = () -> {
+      EditText field = input("Ваш ответ", false);
+      field.setFilters(new InputFilter[] {new InputFilter.LengthFilter(300)});
+      LinearLayout box = column();
+      pad(box, 20);
+      box.addView(field);
+      Popup dialog =
+          new Ask(this)
+              .setTitle(p.optString("reason"))
+              .setView(box)
+              .setNegativeButton("Отмена", null)
+              .setPositiveButton("Ответить", null)
+              .create();
+      dialog.setOnShowListener(
+          d -> dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String answer = field.getText().toString().trim();
+            if (answer.isEmpty()) {
+              field.setError("Напишите ответ");
+              return;
+            }
+            dialog.dismiss();
+            boolean answered = manager.answerClarify(p.optLong("id"), answer);
+            after.run();
+            if (answered) undoBar("Запомнил: " + answer);
+            else toast("Запись уже изменилась");
+          }));
+      dialog.show();
+    };
+    Runnable skip = () -> {
+      manager.state(p.optLong("id"), "dismissed");
+      after.run();
+    };
+    if (inNote) {
+      parent.addView(noteAssistantActions(
+          noteAssistantAction("Свой ответ", "chat", customAnswer),
+          noteAssistantAction("Не нужно", null, skip)));
+      return;
+    }
+    parent.addView(button("Свой ответ", options == null || options.length() == 0, customAnswer));
     gap(parent, 6);
     JSONArray sources = p.optJSONArray("sources");
     long noteId = sources == null || sources.length() == 0 ? 0 : sources.optJSONObject(0).optLong("id");
@@ -4536,13 +4542,7 @@ public final class MainActivity extends Activity
                 if (suggestionsPopup != null) suggestionsPopup.dismiss();
                 openNote(noteId);
               }));
-    parent.addView(
-        quietAction(
-            "Не нужно",
-            () -> {
-              manager.state(p.optLong("id"), "dismissed");
-              after.run();
-            }));
+    parent.addView(quietAction("Не нужно", skip));
   }
 
   /** «Разобрать план» для большой задачи: открыть чат по заметке или отказаться (больше не предлагать). */
@@ -4578,17 +4578,11 @@ public final class MainActivity extends Activity
     ManagerStore manager = new ManagerStore(store);
     JSONObject p = manager.pendingQuestion(noteId);
     if (p == null) return;
-    gap(content, 12);
-    LinearLayout box = column();
-    pad(box, 14);
-    box.setBackground(shape(LIME, 12));
-    TextView head = text("Вопрос помощника", 13, GREEN);
-    head.setTypeface(null, Typeface.BOLD);
-    if (Build.VERSION.SDK_INT >= 28) head.setAccessibilityHeading(true);
-    box.addView(head);
-    gap(box, 4);
-    box.addView(text(p.optString("reason"), 15, INK));
-    gap(box, 8);
+    LinearLayout box = noteAssistantCard("Вопрос помощника");
+    TextView question = text(p.optString("reason"), 16, INK);
+    question.setLineSpacing(dp(2), 1);
+    box.addView(question);
+    gap(box, 16);
     clarifyOptions(
         box,
         p,
@@ -4596,8 +4590,76 @@ public final class MainActivity extends Activity
         () -> {
           stash();
           render();
-        });
+        },
+        true);
     content.addView(box);
+  }
+
+  private int noteAssistantFill() {
+    return dark ? 0xFF2C4236 : 0xFFDCECDD;
+  }
+
+  private LinearLayout noteAssistantCard(String label) {
+    LinearLayout card = column();
+    GradientDrawable background = shape(dark ? LIME : 0xFFEEF5EE, 14);
+    background.setStroke(dp(1), dark ? STROKE : 0xFFD7E1D8);
+    card.setBackground(background);
+    pad(card, 16);
+    LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+    params.topMargin = dp(18);
+    card.setLayoutParams(params);
+
+    TextView badge = text(label, 13, GREEN);
+    badge.setBackground(shape(noteAssistantFill(), 8));
+    badge.setPaddingRelative(dp(8), dp(3), dp(8), dp(3));
+    badge.setCompoundDrawablesRelativeWithIntrinsicBounds(new Glyph("spark", GREEN, 16), null, null, null);
+    badge.setCompoundDrawablePadding(dp(4));
+    if (Build.VERSION.SDK_INT >= 28) badge.setAccessibilityHeading(true);
+    card.addView(badge, new LinearLayout.LayoutParams(-2, -2));
+    gap(card, 16);
+    return card;
+  }
+
+  private TextView noteAssistantAction(String label, String icon, Runnable action) {
+    TextView view = button(label, false, action);
+    view.setMinHeight(dp(44));
+    view.setPaddingRelative(dp(14), dp(6), dp(14), dp(6));
+    if (icon == null) {
+      view.setBackground(new RippleDrawable(
+          android.content.res.ColorStateList.valueOf(0x2028634B), null, shape(WHITE, 24)));
+    } else {
+      view.setBackground(ripple(noteAssistantFill(), 24));
+    }
+    if (icon != null) {
+      view.setCompoundDrawablesRelativeWithIntrinsicBounds(new Glyph(icon, GREEN, 20), null, null, null);
+      view.setCompoundDrawablePadding(dp(8));
+    }
+    return view;
+  }
+
+  private LinearLayout noteAssistantActions(TextView primary, TextView secondary) {
+    LinearLayout actions = new LinearLayout(this) {
+      @Override
+      protected void onMeasure(int widthSpec, int heightSpec) {
+        int spacing = dp(6);
+        int unspecified = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED);
+        primary.measure(unspecified, unspecified);
+        secondary.measure(unspecified, unspecified);
+        boolean stack = View.MeasureSpec.getMode(widthSpec) != View.MeasureSpec.UNSPECIFIED
+            && primary.getMeasuredWidth() + secondary.getMeasuredWidth() + spacing
+                > View.MeasureSpec.getSize(widthSpec);
+        int orientation = stack ? VERTICAL : HORIZONTAL;
+        if (getOrientation() != orientation) setOrientation(orientation);
+        LayoutParams params = (LayoutParams) secondary.getLayoutParams();
+        params.setMarginStart(stack ? 0 : spacing);
+        params.topMargin = stack ? spacing : 0;
+        super.onMeasure(widthSpec, heightSpec);
+      }
+    };
+    actions.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+    actions.addView(primary, new LinearLayout.LayoutParams(-2, -2));
+    actions.addView(secondary, new LinearLayout.LayoutParams(-2, -2));
+    return actions;
   }
 
   /** Строка журнала агента: что сделано, когда и «Отменить», пока прошло меньше суток. */
@@ -11994,6 +12056,12 @@ public final class MainActivity extends Activity
           check.lineTo(10, 18);
           check.lineTo(21, 6);
           c.drawPath(check, paint);
+        }
+        case "calendar" -> {
+          c.drawRoundRect(4, 5, 20, 21, 1.5f, 1.5f, paint);
+          c.drawLine(4, 10, 20, 10, paint);
+          c.drawLine(8, 3, 8, 7, paint);
+          c.drawLine(16, 3, 16, 7, paint);
         }
         case "spark" -> {
           Path star = new Path();
