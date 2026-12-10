@@ -3,9 +3,6 @@ package app.fastnotes;
 import android.content.ComponentName;
 import android.content.Context;
 import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
-import android.os.SystemClock;
 import android.service.voice.VoiceInteractionService;
 import android.service.voice.VoiceInteractionSession;
 
@@ -13,21 +10,22 @@ import android.service.voice.VoiceInteractionSession;
 public final class SystemAssistantService extends VoiceInteractionService {
   // Both the launcher activity and the service lifecycle run on the main thread.
   private static SystemAssistantService ready;
-  private static long shortcutExpires;
   private boolean destroyed;
+  static final String FROM_LAUNCHER = "app.fastnotes.extra.FROM_LAUNCHER";
 
   static boolean openFromShortcut(Context context) {
-    if (!isActiveService(context, new ComponentName(context, SystemAssistantService.class)))
+    if (ready == null
+        || !isActiveService(context, new ComponentName(context, SystemAssistantService.class)))
       return false;
-    new Handler(Looper.getMainLooper()).post(() -> {
-      if (ready != null) {
-        ready.showShortcutSession();
-      } else {
-        // The launcher can start our process before Android finishes binding the service.
-        shortcutExpires = SystemClock.uptimeMillis() + 3000;
-      }
-    });
-    return true;
+    Bundle args = new Bundle();
+    args.putBoolean(FROM_LAUNCHER, true);
+    try {
+      ready.showSession(args, VoiceInteractionSession.SHOW_WITH_ASSIST
+          | VoiceInteractionSession.SHOW_WITH_SCREENSHOT);
+      return true;
+    } catch (IllegalStateException unavailable) {
+      return false;
+    }
   }
 
   @Override
@@ -35,9 +33,6 @@ public final class SystemAssistantService extends VoiceInteractionService {
     super.onReady();
     if (destroyed) return;
     ready = this;
-    boolean pending = shortcutExpires > SystemClock.uptimeMillis();
-    shortcutExpires = 0;
-    if (pending) showShortcutSession();
   }
 
   @Override
@@ -53,8 +48,4 @@ public final class SystemAssistantService extends VoiceInteractionService {
     super.onDestroy();
   }
 
-  private void showShortcutSession() {
-    showSession(new Bundle(), VoiceInteractionSession.SHOW_WITH_ASSIST
-        | VoiceInteractionSession.SHOW_WITH_SCREENSHOT);
-  }
 }

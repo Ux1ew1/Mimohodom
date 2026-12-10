@@ -8,6 +8,10 @@
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.READ_CALENDAR" />
     <uses-permission android:name="android.permission.WRITE_CALENDAR" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <queries>
+        <intent><action android:name="android.speech.RecognitionService" /></intent>
+    </queries>
     <application android:theme="@style/AppTheme" android:label="${appLabel}" android:icon="@drawable/ic_app" android:allowBackup="false" android:fullBackupContent="false" android:dataExtractionRules="@xml/data_extraction_rules" android:supportsRtl="true" android:usesCleartextTraffic="false">
         <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop" android:windowSoftInputMode="adjustResize">
             <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
@@ -16,8 +20,11 @@
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
         </activity>
         <activity android:name=".AssistantShortcutActivity" android:exported="true"
-            android:theme="@android:style/Theme.NoDisplay" android:taskAffinity=""
-            android:excludeFromRecents="true" android:noHistory="true" />
+            android:theme="@style/AssistantOverlay" android:taskAffinity=""
+            android:excludeFromRecents="true" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".AssistantMicrophoneActivity" android:exported="false"
+            android:theme="@style/AssistantOverlay" android:taskAffinity=""
+            android:excludeFromRecents="true" />
         <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.files" android:exported="false" android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths" />
         </provider>

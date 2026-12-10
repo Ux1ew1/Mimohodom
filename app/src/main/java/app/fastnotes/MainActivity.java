@@ -41,6 +41,8 @@ public final class MainActivity extends Activity
   private static final int WHITE = 0xFFFFFFFF;
   private static final int NOTE_BODY_LIMIT = 100000;
   static final int CHAT_INPUT_LIMIT = 2000;
+  static final String ACTION_ASSISTANT_NOTE = "app.fastnotes.action.ASSISTANT_NOTE";
+  static final String EXTRA_ASSISTANT_REMINDER = "app.fastnotes.extra.ASSISTANT_REMINDER";
   /**
    * Палитра текущей темы. Задаётся {@link #applyPalette} до построения экрана; GREEN — цвет
    * текста и значков акцента, FILL — заливка главных кнопок (на ней лежит белый), SURFACE —
@@ -427,11 +429,12 @@ public final class MainActivity extends Activity
     if (action == null) return;
     switch (action) {
       case Intent.ACTION_SEND -> handleShare(intent);
-      case "app.fastnotes.action.NEW_NOTE" -> {
+      case "app.fastnotes.action.NEW_NOTE", ACTION_ASSISTANT_NOTE -> {
         tab = 1;
         page = "home";
         editing = 0;
         focusEditor = true;
+        if (ACTION_ASSISTANT_NOTE.equals(action)) prefillAssistantNote(intent);
       }
       case TodayWidget.ACTION_TODAY -> {
         todayOrigin = 0;
@@ -458,6 +461,24 @@ public final class MainActivity extends Activity
       }
       default -> {}
     }
+  }
+
+  private void prefillAssistantNote(Intent intent) {
+    String incoming = intent.getStringExtra(Intent.EXTRA_TEXT);
+    long at = intent.getLongExtra(EXTRA_ASSISTANT_REMINDER, 0);
+    String prefix = draftPrefix();
+    SharedPreferences.Editor draft = prefs.edit();
+    if (incoming != null && !incoming.trim().isEmpty()) {
+      String body = incoming.substring(0, Math.min(incoming.length(), CHAT_INPUT_LIMIT)).trim();
+      String existing = prefs.getString(prefix + "body", "");
+      String combined = existing.isEmpty() ? body : existing + "\n\n" + body;
+      if (existing.length() < NOTE_BODY_LIMIT)
+        draft.putString(prefix + "body", combined.substring(0, Math.min(combined.length(), NOTE_BODY_LIMIT)));
+    }
+    if (at > System.currentTimeMillis()) {
+      draft.putLong(prefix + "reminder", at).putInt(prefix + "repeat", 0).putString(prefix + "times", "");
+    }
+    draft.apply();
   }
 
   @Override

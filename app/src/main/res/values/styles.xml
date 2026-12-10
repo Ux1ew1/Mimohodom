@@ -14,6 +14,16 @@
     <style name="AppThemeLight" parent="BaseTheme" />
     <style name="AppTheme" parent="AppThemeLight" />
 
+    <style name="AssistantOverlay" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:colorAccent">#28634B</item>
+    </style>
+
     <style name="DarkAlert" parent="android:style/Theme.Material.Dialog.Alert">
         <item name="android:colorBackground">#1A2420</item>
         <item name="android:colorAccent">#6FCB9F</item>

@@ -32,6 +32,10 @@ final class SystemAssistantPanelTest {
       try {
         shell(ui, "am start -W -a android.settings.SETTINGS");
         shell(ui, "input keyevent 219");
+        find(ui, "Что сделать?");
+        find(ui, "Напомнить завтра в 09:00");
+        require(find(ui, "Клавиатура").performAction(AccessibilityNodeInfo.ACTION_CLICK),
+            "Switch from voice to keyboard");
         send(ui, first);
         find(ui, "За последние 7 дней");
         send(ui, "Покажи дубликаты за год");
