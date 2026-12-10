@@ -27,7 +27,7 @@ public final class AssistantShortcutActivity extends Activity {
       }
     });
     setContentView(panel.createView(getWindow(), true));
-    panel.show("Вызван с рабочего стола", false);
+    panel.show(false);
   }
 
   @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grants) {

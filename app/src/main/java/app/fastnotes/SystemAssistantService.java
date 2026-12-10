@@ -11,16 +11,12 @@ public final class SystemAssistantService extends VoiceInteractionService {
   // Both the launcher activity and the service lifecycle run on the main thread.
   private static SystemAssistantService ready;
   private boolean destroyed;
-  static final String FROM_LAUNCHER = "app.fastnotes.extra.FROM_LAUNCHER";
-
   static boolean openFromShortcut(Context context) {
     if (ready == null
         || !isActiveService(context, new ComponentName(context, SystemAssistantService.class)))
       return false;
-    Bundle args = new Bundle();
-    args.putBoolean(FROM_LAUNCHER, true);
     try {
-      ready.showSession(args, VoiceInteractionSession.SHOW_WITH_ASSIST
+      ready.showSession(new Bundle(), VoiceInteractionSession.SHOW_WITH_ASSIST
           | VoiceInteractionSession.SHOW_WITH_SCREENSHOT);
       return true;
     } catch (IllegalStateException unavailable) {

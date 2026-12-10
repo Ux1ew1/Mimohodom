@@ -1,6 +1,7 @@
 package app.fastnotes;
 
 import android.accessibilityservice.AccessibilityServiceInfo;
+import android.animation.ValueAnimator;
 import android.app.Instrumentation;
 import android.app.UiAutomation;
 import android.content.Context;
@@ -32,11 +33,14 @@ final class SystemAssistantPanelTest {
       try {
         shell(ui, "am start -W -a android.settings.SETTINGS");
         shell(ui, "input keyevent 219");
-        find(ui, "Что сделать?");
-        find(ui, "Напомнить завтра в 09:00");
-        require(find(ui, "Клавиатура").performAction(AccessibilityNodeInfo.ACTION_CLICK),
-            "Switch from voice to keyboard");
+        find(ui, "Напишите вопрос");
+        find(ui, "Микрофон");
+        var initial = ui.getRootInActiveWindow();
+        require(findNode(initial, "Системный вызов") == null
+            && findNode(initial, "Напомнить завтра в 09:00") == null,
+            "The panel opens directly in text chat");
         send(ui, first);
+        String revealed = find(ui, "За ").getText().toString();
         find(ui, "За последние 7 дней");
         send(ui, "Покажи дубликаты за год");
         find(ui, "За последние 365 дней");
@@ -58,6 +62,11 @@ final class SystemAssistantPanelTest {
           JSONArray history = store.messages(Long.parseLong(row[0]));
           require(history.length() == 4 && "assistant".equals(history.getJSONObject(3).getString("role")),
               "History contains both turns and answers");
+          if (ValueAnimator.areAnimatorsEnabled()) {
+            String answer = history.getJSONObject(1).getString("content");
+            require(answer.startsWith(revealed) && revealed.length() < answer.length(),
+                "An incomplete reply was visible before the finished text");
+          }
         }
         require(matching == 1, "Both turns appear under one chat");
       } finally {
@@ -84,7 +93,7 @@ final class SystemAssistantPanelTest {
         AccessibilityNodeInfo match = findNode(window.getRoot(), text);
         if (match != null) return match;
       }
-      SystemClock.sleep(100);
+      SystemClock.sleep(30);
     }
     throw new AssertionError("Missing in panel: " + text);
   }

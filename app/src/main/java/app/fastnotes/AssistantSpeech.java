@@ -56,6 +56,7 @@ final class AssistantSpeech {
   abstract static class Listener implements RecognitionListener {
     @Override public void onReadyForSpeech(Bundle params) {}
     @Override public void onBeginningOfSpeech() {}
+    @Override public void onRmsChanged(float rms) {}
     @Override public void onBufferReceived(byte[] buffer) {}
     @Override public void onEndOfSpeech() {}
     @Override public void onPartialResults(Bundle partial) {}

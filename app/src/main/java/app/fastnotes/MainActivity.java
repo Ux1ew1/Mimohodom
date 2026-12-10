@@ -41,8 +41,6 @@ public final class MainActivity extends Activity
   private static final int WHITE = 0xFFFFFFFF;
   private static final int NOTE_BODY_LIMIT = 100000;
   static final int CHAT_INPUT_LIMIT = 2000;
-  static final String ACTION_ASSISTANT_NOTE = "app.fastnotes.action.ASSISTANT_NOTE";
-  static final String EXTRA_ASSISTANT_REMINDER = "app.fastnotes.extra.ASSISTANT_REMINDER";
   /**
    * Палитра текущей темы. Задаётся {@link #applyPalette} до построения экрана; GREEN — цвет
    * текста и значков акцента, FILL — заливка главных кнопок (на ней лежит белый), SURFACE —
@@ -429,12 +427,11 @@ public final class MainActivity extends Activity
     if (action == null) return;
     switch (action) {
       case Intent.ACTION_SEND -> handleShare(intent);
-      case "app.fastnotes.action.NEW_NOTE", ACTION_ASSISTANT_NOTE -> {
+      case "app.fastnotes.action.NEW_NOTE" -> {
         tab = 1;
         page = "home";
         editing = 0;
         focusEditor = true;
-        if (ACTION_ASSISTANT_NOTE.equals(action)) prefillAssistantNote(intent);
       }
       case TodayWidget.ACTION_TODAY -> {
         todayOrigin = 0;
@@ -461,24 +458,6 @@ public final class MainActivity extends Activity
       }
       default -> {}
     }
-  }
-
-  private void prefillAssistantNote(Intent intent) {
-    String incoming = intent.getStringExtra(Intent.EXTRA_TEXT);
-    long at = intent.getLongExtra(EXTRA_ASSISTANT_REMINDER, 0);
-    String prefix = draftPrefix();
-    SharedPreferences.Editor draft = prefs.edit();
-    if (incoming != null && !incoming.trim().isEmpty()) {
-      String body = incoming.substring(0, Math.min(incoming.length(), CHAT_INPUT_LIMIT)).trim();
-      String existing = prefs.getString(prefix + "body", "");
-      String combined = existing.isEmpty() ? body : existing + "\n\n" + body;
-      if (existing.length() < NOTE_BODY_LIMIT)
-        draft.putString(prefix + "body", combined.substring(0, Math.min(combined.length(), NOTE_BODY_LIMIT)));
-    }
-    if (at > System.currentTimeMillis()) {
-      draft.putLong(prefix + "reminder", at).putInt(prefix + "repeat", 0).putString(prefix + "times", "");
-    }
-    draft.apply();
   }
 
   @Override
@@ -6371,22 +6350,12 @@ public final class MainActivity extends Activity
   private void revealChatReply(ScrollView scroller, LinearLayout messages, TextView body,
       CharSequence styled, View details, View stages) {
     details.setVisibility(View.GONE);
-    android.icu.text.BreakIterator breaks = android.icu.text.BreakIterator.getCharacterInstance();
-    breaks.setText(styled.toString());
     long now = SystemClock.uptimeMillis();
     if (revealStartedAt == 0) revealStartedAt = now;
-    int duration = Math.max(320, Math.min(2200, styled.length() * 12));
-    int frames = Math.max(1, duration / 34);
-    ValueAnimator typing = ValueAnimator.ofInt(0, frames);
-    typing.setDuration(duration);
-    typing.setInterpolator(new android.view.animation.LinearInterpolator());
-    typing.addUpdateListener(animation -> {
-      int frame = (int) animation.getAnimatedValue();
-      int target = Math.max(1, (int) ((long) styled.length() * frame / frames));
-      int end = target == styled.length() ? target : breaks.following(target - 1);
-      if (body.length() == end) return;
+    ValueAnimator typing = ReplyTyping.create(styled, part -> {
+      if (body.length() == part.length()) return;
       followChatReply(scroller, messages);
-      body.setText(styled.subSequence(0, end));
+      body.setText(part);
     });
     typing.addListener(new android.animation.AnimatorListenerAdapter() {
       @Override
@@ -6402,7 +6371,7 @@ public final class MainActivity extends Activity
     });
     chatMotion = typing;
     typing.start();
-    typing.setCurrentPlayTime(Math.min(duration, now - revealStartedAt));
+    typing.setCurrentPlayTime(Math.min(typing.getDuration(), now - revealStartedAt));
   }
 
   private void followChatReply(ScrollView scroller, LinearLayout messages) {

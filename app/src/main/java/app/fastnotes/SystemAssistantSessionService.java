@@ -53,13 +53,7 @@ public final class SystemAssistantSessionService extends VoiceInteractionSession
 
       @Override public void onShow(Bundle args, int flags) {
         super.onShow(args, flags);
-        String origin = "Системный вызов";
-        if (args != null && args.getBoolean(SystemAssistantService.FROM_LAUNCHER))
-          origin = "Вызван с рабочего стола";
-        else if ((flags & SHOW_SOURCE_PUSH_TO_TALK) != 0)
-          origin = "Вызван аппаратной кнопкой";
-        panel.show(origin, (flags & SHOW_WITH_SCREENSHOT) != 0);
-        if ((flags & SHOW_SOURCE_PUSH_TO_TALK) != 0) panel.listenAfterButton();
+        panel.show((flags & SHOW_WITH_SCREENSHOT) != 0);
       }
 
       @Override public void onHandleScreenshot(Bitmap screenshot) {
