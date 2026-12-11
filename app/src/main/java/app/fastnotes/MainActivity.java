@@ -999,7 +999,7 @@ public final class MainActivity extends Activity
     }
     root = column();
     root.setBackgroundColor(pageColor());
-    frame = Build.VERSION.SDK_INT >= 31 ? new GlassFrame() : new FrameLayout(this);
+    frame = new FrameLayout(this);
     frame.setBackgroundColor(pageColor());
     frame.addView(root, new FrameLayout.LayoutParams(-1, -1));
     setContentView(frame);
@@ -1141,226 +1141,33 @@ public final class MainActivity extends Activity
     }
   }
 
-  private enum DockEffect {
-    BLUR("Размытие фона"), ADAPT("Адаптивная прозрачность"), GRAIN("Бумажное зерно"),
-    TOUCH("Свет под пальцем"), RIM("Блики по краям"), GLOW("Свечение кнопки «+»");
-
-    final String label;
-    DockEffect(String label) { this.label = label; }
-    boolean supported() { return Build.VERSION.SDK_INT >= 31 || (this != BLUR && this != ADAPT); }
-    String key() { return "dock." + name(); }
-  }
-
-  private boolean effect(DockEffect effect) {
-    return effect.supported() && prefs.getBoolean(effect.key(), true);
-  }
-
-  private void dockSettings() {
-    section("Нижняя панель", true);
-    secondary(content, Build.VERSION.SDK_INT >= 31
-        ? "Прозрачность подстраивается под яркость фона. Изменения видны сразу."
-        : "Размытие и адаптивная прозрачность доступны с Android 12.");
-    for (DockEffect effect : DockEffect.values()) {
-      Switch option = toggle(effect.label, effect(effect));
-      option.setEnabled(effect.supported());
-      option.setOnCheckedChangeListener((v, checked) -> {
-        prefs.edit().putBoolean(effect.key(), checked).apply();
-        frame.removeView(dock);
-        frame.removeView(dockFade);
-        bottomNav();
-        frame.invalidate();
-      });
-      content.addView(option);
-    }
-  }
-
-  private Paint paperGrain;
-
-  private Paint paperGrain() {
-    if (paperGrain != null) return paperGrain;
-    // Мелкие светлые и тёмные волокна, неподвижные при прокрутке.
-    Bitmap paper = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888);
-    Canvas tile = new Canvas(paper);
-    Random random = new Random(73);
-    Paint fiber = new Paint();
-    for (int i = 0; i < 1800; i++) {
-      int x = random.nextInt(96), y = random.nextInt(96);
-      fiber.setColor(random.nextBoolean() ? 0x0CFFF9DA : 0x100C2118);
-      tile.drawRect(x, y, x + 1 + random.nextInt(3), y + 1, fiber);
-    }
-    paperGrain = new Paint();
-    paperGrain.setShader(new BitmapShader(paper, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT));
-    return paperGrain;
-  }
-
-  // Записываем страницу один раз. Вторая отрисовка использует тот же список команд,
-  // но размывает только полосу под панелью, не затрагивая её значки и блики.
-  @androidx.annotation.RequiresApi(31)
-  private final class GlassFrame extends FrameLayout {
-    private final RenderNode pageNode = new RenderNode("Page");
-    private final RenderNode blurNode = new RenderNode("Dock backdrop");
-    private final RenderNode shadeNode = new RenderNode("Paper density");
-    private boolean blur, adaptive;
-    private final Path mask = new Path();
-
-    GlassFrame() {
-      super(MainActivity.this);
-    }
-
-    void configureBackdrop() {
-      blur = effect(DockEffect.BLUR);
-      adaptive = effect(DockEffect.ADAPT);
-      float radius = dp(12);
-      blurNode.setRenderEffect(blur ? RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP) : null);
-      // На контрастных участках бумага плотнее. Яркость вычисляется на GPU без снимков экрана.
-      if (adaptive) {
-        float k = dark ? 0.62f : -0.62f;
-        int ink = dark ? 0x182720 : 0xF5F8EF;
-        ColorMatrixColorFilter density = new ColorMatrixColorFilter(new float[] {
-            0, 0, 0, 0, Color.red(ink),
-            0, 0, 0, 0, Color.green(ink),
-            0, 0, 0, 0, Color.blue(ink),
-            k * .21f, k * .72f, k * .07f, 0, dark ? 0 : 158});
-        shadeNode.setRenderEffect(RenderEffect.createColorFilterEffect(density));
-      } else shadeNode.setRenderEffect(null);
-    }
-
-    @Override protected boolean drawChild(Canvas canvas, View child, long time) {
-      if ((!blur && !adaptive) || child != root || !canvas.isHardwareAccelerated() || dock == null
-          || dock.getVisibility() != VISIBLE || dock.getHeight() == 0) {
-        return super.drawChild(canvas, child, time);
-      }
-      pageNode.setPosition(0, 0, getWidth(), getHeight());
-      boolean animating = super.drawChild(pageNode.beginRecording(), child, time);
-      pageNode.endRecording();
-      canvas.drawRenderNode(pageNode);
-
-      int pad = dp(24);
-      View island = dock.getChildAt(0);
-      View menu = dock.getChildAt(1);
-      int left = (int) island.getX() - pad;
-      int top = dock.getTop() - pad;
-      int right = (int) Math.ceil(menu.getX()) + menu.getWidth() + pad;
-      blurNode.setPosition(left, top, right, dock.getBottom() + pad);
-      RecordingCanvas strip = blurNode.beginRecording();
-      strip.translate(-left, -top);
-      strip.drawRenderNode(pageNode);
-      blurNode.endRecording();
-
-      mask.rewind();
-      addMask(island, dp(22));
-      addMask(menu, dp(14));
-      int save = canvas.save();
-      canvas.clipPath(mask);
-      if (blur) canvas.drawRenderNode(blurNode);
-      if (adaptive) {
-        shadeNode.setPosition(left, top, right, dock.getBottom() + pad);
-        RecordingCanvas shade = shadeNode.beginRecording();
-        shade.translate(-left, -top);
-        shade.drawRenderNode(blurNode);
-        shadeNode.endRecording();
-        canvas.drawRenderNode(shadeNode);
-      }
-      canvas.restoreToCount(save);
-      return animating;
-    }
-
-    private void addMask(View view, float radius) {
-      float x = dock.getX() + view.getX(), y = dock.getY() + view.getY();
-      mask.addRoundRect(x, y, x + view.getWidth(), y + view.getHeight(), radius, radius, Path.Direction.CW);
-    }
-  }
-
-  private enum DockPart { ISLAND, TILE, CREATE, MENU }
-
-  private GradientDrawable dockGlass(DockPart part) {
-    boolean surface = part == DockPart.ISLAND || part == DockPart.MENU;
-    boolean highlights = effect(DockEffect.RIM);
-    Paint grain = surface && effect(DockEffect.GRAIN) ? paperGrain() : null;
-    int[] tint = switch (part) {
-      case ISLAND -> dark ? new int[] {0xDC20302A, 0xD31B2924, 0xC815221E}
-                          : new int[] {0xDAFFFFFF, 0xCDEBF1E6, 0xD4DBE8DF};
-      case MENU -> dark ? new int[] {0xDC202D29, 0xD5202E28}
-                        : new int[] {0xDAFFFFFF, 0xD4DBE8DF};
-      case TILE -> dark ? new int[] {0x194F6860, 0x22788980}
-                        : new int[] {0x84FFFFFF, 0x386B8979};
-      case CREATE -> dark ? new int[] {0xFA299B60, 0xF820854F, 0xF7167042}
-                          : new int[] {0xFF36835F, 0xFF216445};
-    };
-    int[] edge = switch (part) {
-      case ISLAND -> dark ? new int[] {0x75609674, 0x463E7350, 0x58447555}
-                          : new int[] {0xEFFFFFFF, 0x59688471, 0x76688471};
-      case CREATE -> new int[] {0x83B4F7CA, 0x363FAE71, 0x3852AF79};
-      default -> dark ? new int[] {0x64BCD2C9, 0x48789387, 0x425D8072}
-                      : new int[] {0xFAFFFFFF, 0x52678471, 0x71678471};
-    };
-    int radius = dp(part == DockPart.ISLAND ? 22 : 14);
-    // Блик сильнее у верхнего левого скругления. Шейдер меняется только при смене размеров.
-    GradientDrawable glass = new GradientDrawable(GradientDrawable.Orientation.TL_BR, tint) {
-      private final Paint rim = new Paint(Paint.ANTI_ALIAS_FLAG);
-      private final RectF outline = new RectF();
-
-      @Override protected void onBoundsChange(Rect bounds) {
-        super.onBoundsChange(bounds);
-        if (bounds.isEmpty()) return;
-        float width = dp(1);
-        outline.set(bounds);
-        outline.inset(width / 2, width / 2);
-        if (!highlights) return;
-        rim.setStyle(Paint.Style.STROKE);
-        rim.setStrokeWidth(width);
-        rim.setShader(new LinearGradient(bounds.left, bounds.top,
-            bounds.left + bounds.height() * 0.45f, bounds.bottom, edge, null, Shader.TileMode.CLAMP));
-      }
-
-      @Override public void draw(Canvas canvas) {
-        super.draw(canvas);
-        if (grain != null) canvas.drawRoundRect(outline, radius, radius, grain);
-        if (!highlights) return;
-        float inner = radius - rim.getStrokeWidth() / 2;
-        canvas.drawRoundRect(outline, inner, inner, rim);
-      }
-    };
-    glass.setCornerRadius(radius);
-    if (surface && (effect(DockEffect.BLUR) || effect(DockEffect.ADAPT))) {
-      glass.setAlpha(effect(DockEffect.ADAPT) ? 176 : 200);
-    }
+  private GradientDrawable dockGlass(int radius, boolean tile) {
+    int[] tint = dark
+        ? (tile ? new int[] {0x345D786E, 0x22415048, 0x2823342D}
+                : new int[] {0xC0385147, 0xB222352D, 0xBE182820})
+        : (tile ? new int[] {0x54FFFFFF, 0x28F0F6ED, 0x385C7C6A}
+                : new int[] {0xDAFFFFFF, 0xCDEBF1E6, 0xD4DBE8DF});
+    GradientDrawable glass = new GradientDrawable(GradientDrawable.Orientation.TL_BR, tint);
+    glass.setCornerRadius(dp(radius));
+    glass.setStroke(dp(1), dark ? (tile ? 0x445C8273 : 0x58638B79)
+        : (tile ? 0x49678471 : 0x59688471));
     return glass;
   }
 
-  private RippleDrawable dockKey(DockPart part) {
-    android.content.res.ColorStateList feedback = android.content.res.ColorStateList.valueOf(
-        dark ? 0x18FFFFFF : 0x15618470);
-    if (!effect(DockEffect.TOUCH)) return new RippleDrawable(feedback, dockGlass(part), shape(WHITE, 14));
-    return new RippleDrawable(feedback, dockGlass(part), shape(WHITE, 14)) {
-      private final Paint light = new Paint(Paint.ANTI_ALIAS_FLAG);
-      private final Matrix position = new Matrix();
-      private final RadialGradient spot = new RadialGradient(0, 0, dp(29),
-          dark ? 0x559CE5BB : 0x80FFF6CC, Color.TRANSPARENT, Shader.TileMode.CLAMP);
-
-      @Override public void setHotspot(float x, float y) {
-        super.setHotspot(x, y);
-        position.setTranslate(x, y);
-        spot.setLocalMatrix(position);
-        light.setShader(spot);
-        invalidateSelf();
-      }
-
-      @Override public void draw(Canvas canvas) {
-        super.draw(canvas);
-        for (int state : getState()) {
-          if (light.getShader() == null || state != android.R.attr.state_pressed) continue;
-          Rect b = getBounds();
-          canvas.drawRoundRect(b.left, b.top, b.right, b.bottom, dp(14), dp(14), light);
-          break;
-        }
-      }
-    };
+  private RippleDrawable dockKey(boolean create) {
+    GradientDrawable face = dockGlass(14, true);
+    if (create) {
+      face = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+          dark ? new int[] {0xFF358B66, 0xFF25694C} : new int[] {0xFF36795B, 0xFF255D46});
+      face.setCornerRadius(dp(14));
+      face.setStroke(dp(1), 0x6678B897);
+    }
+    return new RippleDrawable(android.content.res.ColorStateList.valueOf(dark ? 0x28FFFFFF : 0x25618470),
+        face, shape(WHITE, 14));
   }
 
   /** Плавающая панель с тремя вкладками и меню «Ещё». */
   private void bottomNav() {
-    if (Build.VERSION.SDK_INT >= 31 && frame instanceof GlassFrame glass) glass.configureBackdrop();
     // Мягкий переход под панелью. Касания проходят сквозь него к списку.
     dockFade = new View(this);
     dockFade.setBackground(
@@ -1372,29 +1179,20 @@ public final class MainActivity extends Activity
     dock.setClipChildren(false);
     dock.setClipToPadding(false);
     FrameLayout island = new FrameLayout(this);
-    island.setBackground(dockGlass(DockPart.ISLAND));
-    if (effect(DockEffect.GLOW)) {
-      View glow = new View(this);
-      GradientDrawable halo = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-          new int[] {dark ? 0x6334C978 : 0x44349B66, 0x0034B871});
-      halo.setGradientType(GradientDrawable.RADIAL_GRADIENT);
-      halo.setGradientRadius(dp(39));
-      glow.setBackground(halo);
-      island.addView(glow, new FrameLayout.LayoutParams(dp(88), dp(64), Gravity.CENTER));
-    }
+    island.setBackground(dockGlass(20, false));
     island.setElevation(dp(6));
     dock.addView(island, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
 
-    int menuSize = 46;
+    int menuSize = 48;
     int edgeMargin = 16;
     // У центрированного острова с обеих сторон остаётся место под кнопку и зазор.
     int islandWidth = getResources().getConfiguration().screenWidthDp - 2 * (menuSize + edgeMargin + 8);
     int itemWidth = dp(Math.min(46, Math.max(24, (islandWidth - 16) / 3)));
-    int itemGap = dp(Math.min(15, Math.max(4, (islandWidth - 3 * 46) / 4)));
+    int itemGap = dp(Math.min(14, Math.max(4, (islandWidth - 3 * 46) / 4)));
     // Подсветка активной вкладки лежит под значками и скользит к новой вкладке.
     int step = itemWidth + itemGap;
     View marker = new View(this);
-    marker.setBackground(shape(dark ? 0x14597569 : 0x667BA389, 14));
+    marker.setBackground(shape(dark ? 0x42628373 : 0x667BA389, 14));
     FrameLayout.LayoutParams markerParams = new FrameLayout.LayoutParams(itemWidth, dp(46));
     markerParams.leftMargin = itemGap;
     markerParams.topMargin = dp(9);
@@ -1422,7 +1220,7 @@ public final class MainActivity extends Activity
       item.setScaleType(ImageView.ScaleType.CENTER);
       item.setImageDrawable(new Glyph(icons[i], add ? WHITE : MUTED, 24));
       if (!add) item.setColorFilter(i == (animate ? from : to) ? GREEN : MUTED);
-      item.setBackground(dockKey(add ? DockPart.CREATE : DockPart.TILE));
+      item.setBackground(dockKey(add));
       item.setContentDescription(labels[i]);
       item.setFocusable(true);
       item.setClickable(true);
@@ -1440,7 +1238,9 @@ public final class MainActivity extends Activity
     ImageView more = new ImageView(this);
     more.setScaleType(ImageView.ScaleType.CENTER);
     more.setImageDrawable(new Glyph("more", MUTED, 24));
-    more.setBackground(dockKey(DockPart.MENU));
+    more.setBackground(new RippleDrawable(
+        android.content.res.ColorStateList.valueOf(dark ? 0x28FFFFFF : 0x25618470),
+        dockGlass(16, false), shape(WHITE, 16)));
     more.setElevation(dp(6));
     more.setContentDescription("Ещё");
     more.setFocusable(true);
@@ -1449,8 +1249,8 @@ public final class MainActivity extends Activity
       showDockMenu(v);
     });
     FrameLayout.LayoutParams moreParams =
-        new FrameLayout.LayoutParams(dp(menuSize), dp(menuSize), Gravity.CENTER);
-    more.setTranslationX((3 * itemWidth + 4 * itemGap + dp(menuSize)) / 2f + dp(8));
+        new FrameLayout.LayoutParams(dp(menuSize), dp(menuSize), Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+    moreParams.rightMargin = dp(edgeMargin);
     dock.addView(more, moreParams);
     if (animate) {
       android.animation.ArgbEvaluator argb = new android.animation.ArgbEvaluator();
@@ -10621,7 +10421,6 @@ public final class MainActivity extends Activity
     secondary(
         content,
         "Короткий отклик при нажатиях, переходах между вкладками и сохранении заметки.");
-    dockSettings();
     section("Данные", true);
     content.addView(
         button(

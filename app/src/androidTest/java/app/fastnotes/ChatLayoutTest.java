@@ -22,66 +22,6 @@ import org.json.JSONObject;
 final class ChatLayoutTest {
   private ChatLayoutTest() {}
 
-  private static void verifyDockBlur(Instrumentation instrumentation, MainActivity screen) throws Exception {
-    if (android.os.Build.VERSION.SDK_INT < 31 || !screen.getWindow().getDecorView().isHardwareAccelerated()) return;
-    FutureTask<Rect> pattern = new FutureTask<>(() -> {
-      View root = screen.getWindow().getDecorView();
-      View notes = find(root, v -> "Заметки".equals(v.getContentDescription()) && v.isClickable());
-      View add = find(root, v -> "Записать".equals(v.getContentDescription()) && v.isClickable());
-      require(notes != null && add != null, "Notes and Create are available for the blur probe");
-      View island = (View) notes.getParent().getParent();
-      ViewGroup frame = (ViewGroup) island.getParent().getParent();
-      View page = frame.getChildAt(0);
-      Rect noteBounds = bounds(notes), islandBounds = bounds(island);
-      int gap = bounds(add).left - noteBounds.right;
-      require(gap >= 4, "Notes and Create need two interior probe pixels");
-      int stripe = Math.min(6, gap - 3);
-      int x = noteBounds.right + (gap - 1 - stripe) / 2;
-      Rect area = new Rect(x, islandBounds.top - 10, x + stripe + 1, islandBounds.centerY() + 1);
-      // Резкие полосы на странице должны исчезать только под стеклом.
-      View stripes = new View(screen) {
-        @Override protected void onDraw(Canvas canvas) {
-          android.graphics.Paint paint = new android.graphics.Paint();
-          for (int x = 0; x < getWidth(); x += 2 * stripe) {
-            paint.setColor(0xFFFFFFFF);
-            canvas.drawRect(x, 0, x + stripe, getHeight(), paint);
-          }
-        }
-      };
-      stripes.setBackgroundColor(0xFF000000);
-      stripes.layout(0, 0, page.getWidth(), page.getHeight());
-      ((ViewGroup) page).getOverlay().add(stripes);
-      return area;
-    });
-    instrumentation.runOnMainSync(pattern);
-    Rect area = pattern.get();
-    instrumentation.waitForIdleSync();
-    // Idle UI thread does not guarantee that the compositor has presented the new frame.
-    long deadline = android.os.SystemClock.uptimeMillis() + 3000;
-    do {
-      Bitmap shot = Bitmap.createBitmap(area.width(), area.height(), Bitmap.Config.ARGB_8888);
-      java.util.concurrent.CompletableFuture<Integer> copied = new java.util.concurrent.CompletableFuture<>();
-      android.view.PixelCopy.request(screen.getWindow(), new Rect(area), shot, copied::complete,
-          new android.os.Handler(android.os.Looper.getMainLooper()));
-      int result = copied.get(3, java.util.concurrent.TimeUnit.SECONDS);
-      try {
-        if (result == android.view.PixelCopy.SUCCESS && contrast(shot, 0) > 160) {
-          require(contrast(shot, shot.getHeight() - 1) < 10, "Backdrop stripes blur between dock keys");
-          return;
-        }
-      } finally {
-        shot.recycle();
-      }
-      android.os.SystemClock.sleep(50);
-    } while (android.os.SystemClock.uptimeMillis() < deadline);
-    throw new AssertionError("Stripe fixture is not visible above dock");
-  }
-
-  private static int contrast(Bitmap shot, int y) {
-    return Math.abs(android.graphics.Color.green(shot.getPixel(0, y))
-        - android.graphics.Color.green(shot.getPixel(shot.getWidth() - 1, y)));
-  }
-
   static void manager(Instrumentation instrumentation) throws Exception {
     Context context = instrumentation.getTargetContext();
     require("app.fastnotes.chatuiverify".equals(context.getPackageName()), "Dedicated test variant only");
@@ -89,7 +29,6 @@ final class ChatLayoutTest {
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("manager", true));
     try {
       instrumentation.waitForIdleSync();
-      verifyDockBlur(instrumentation, screen);
       FutureTask<Void> checks = new FutureTask<>(() -> {
         View root = screen.getWindow().getDecorView();
         TextView title = text(root, "Помощник");
@@ -113,16 +52,6 @@ final class ChatLayoutTest {
         glass.recycle();
         require((upper >>> 24) < 225 && (lower >>> 24) < 225 && upper != lower,
             "Island has a translucent face with a subtle light gradient");
-        for (View key : new View[] {notes, add, chats, more}) {
-          Bitmap face = Bitmap.createBitmap(key.getWidth(), key.getHeight(), Bitmap.Config.ARGB_8888);
-          key.getBackground().draw(new Canvas(face));
-          int x = face.getWidth() / 2;
-          int top = face.getPixel(x, 0);
-          int bottom = face.getPixel(x, face.getHeight() - 1);
-          face.recycle();
-          require(android.graphics.Color.green(top) > android.graphics.Color.green(bottom) + 10,
-              "Upper glass rim catches the light: " + key.getContentDescription());
-        }
         View shortcut = find(root, view -> "Открыть журнал помощника".equals(view.getContentDescription()));
         require(shortcut != null && shortcut.isClickable(), "Journal is moved to a dedicated top shortcut");
         require(shortcut.performClick(), "Journal opens");
@@ -131,25 +60,6 @@ final class ChatLayoutTest {
             "Journal is not part of the proposal list");
         screen.onBackPressed();
         text(root, "Предложения");
-        java.lang.reflect.Method open = MainActivity.class.getDeclaredMethod("openSettings", String.class);
-        open.setAccessible(true);
-        open.invoke(screen, "settings.app");
-        String[] effects = {"Размытие фона", "Адаптивная прозрачность", "Бумажное зерно",
-            "Свет под пальцем", "Блики по краям", "Свечение кнопки «+»"};
-        for (boolean enabled : new boolean[] {false, true}) {
-          for (String label : effects) {
-            android.widget.Switch control = (android.widget.Switch) text(root, label);
-            if (!control.isEnabled()) continue;
-            require(control.isChecked() != enabled, "Independent switch: " + label);
-            control.performClick();
-            require(control.isChecked() == enabled, "Toggle: " + label);
-          }
-          open.invoke(screen, "settings.app");
-          for (String label : effects) {
-            android.widget.Switch control = (android.widget.Switch) text(root, label);
-            require(!control.isEnabled() || control.isChecked() == enabled, "Saved: " + label);
-          }
-        }
         return null;
       });
       instrumentation.runOnMainSync(checks);
