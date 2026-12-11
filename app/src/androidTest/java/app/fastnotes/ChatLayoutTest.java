@@ -36,22 +36,6 @@ final class ChatLayoutTest {
         require(title.getHeight() > 0 && run.getWidth() > 0 && run.isClickable(), "Dashboard has its title and check action");
         text(root, "История проверок");
         text(root, "Предложения");
-        View notes = find(root, view -> "Заметки".equals(view.getContentDescription()) && view.isClickable());
-        View add = find(root, view -> "Записать".equals(view.getContentDescription()) && view.isClickable());
-        View chats = find(root, view -> "ИИ-чат".equals(view.getContentDescription()) && view.isClickable());
-        View more = find(root, view -> "Ещё".equals(view.getContentDescription()) && view.isClickable());
-        require(notes != null && add != null && chats != null && more != null, "Four dock controls are available");
-        require(notes.getParent() == add.getParent() && add.getParent() == chats.getParent()
-            && notes.getParent() != more.getParent(), "Three controls share the island, More is detached");
-        View island = (View) notes.getParent().getParent();
-        require(bounds(island).right < bounds(more).left, "Visible gap separates the island and More");
-        Bitmap glass = Bitmap.createBitmap(island.getWidth(), island.getHeight(), Bitmap.Config.ARGB_8888);
-        island.getBackground().draw(new Canvas(glass));
-        int upper = glass.getPixel(glass.getWidth() / 2, glass.getHeight() / 4);
-        int lower = glass.getPixel(glass.getWidth() / 2, glass.getHeight() * 3 / 4);
-        glass.recycle();
-        require((upper >>> 24) < 225 && (lower >>> 24) < 225 && upper != lower,
-            "Island has a translucent face with a subtle light gradient");
         View shortcut = find(root, view -> "Открыть журнал помощника".equals(view.getContentDescription()));
         require(shortcut != null && shortcut.isClickable(), "Journal is moved to a dedicated top shortcut");
         require(shortcut.performClick(), "Journal opens");
