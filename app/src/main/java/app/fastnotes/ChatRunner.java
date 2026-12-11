@@ -212,7 +212,7 @@ public final class ChatRunner {
               if (chatImages.isEmpty()) memory = new AgentMemory(store).new Session(messageId, query);
               answer = agentReply(store, model, query, history, planNote, maxTokens, checkin,
                   payload -> store.complete(key, payload), memory, savedMessage == 0 && chatImages.isEmpty(),
-                  sameContext);
+                  sameContext, settings.getBoolean(ChatBlocks.EXPERIMENT, false));
             } else {
               // Диалог, начатый помощником: он продолжает расспрашивать по ситуации.
               String guidance = checkin ? CheckIn.followUp(local) : "";
@@ -514,6 +514,13 @@ public final class ChatRunner {
   static Polza.Answer agentReply(Store store, String model, String query, JSONArray history,
       long linked, int maxTokens, boolean checkin, AgentCompletion completion,
       AgentMemory.Session memory, boolean allowPresentation, boolean sameContext) throws Exception {
+    return agentReply(store, model, query, history, linked, maxTokens, checkin, completion, memory,
+        allowPresentation, sameContext, false);
+  }
+
+  static Polza.Answer agentReply(Store store, String model, String query, JSONArray history,
+      long linked, int maxTokens, boolean checkin, AgentCompletion completion,
+      AgentMemory.Session memory, boolean allowPresentation, boolean sameContext, boolean design) throws Exception {
     long now = System.currentTimeMillis();
     java.time.ZoneId zone = java.time.ZoneId.systemDefault();
     if (CommandAnalysis.wantsDuplicates(query)) return duplicatesReply(store, query, now);
@@ -606,12 +613,14 @@ public final class ChatRunner {
         + "\nЦелевая заметка явно определена, ID " + targetNote.id
         + ". Верни только действие remind для этой заметки и нужного времени.";
     boolean compose = allowPresentation && !checkin && reminder.isEmpty() && !PlanChat.START.equals(query);
+    design = compose && design;
     JSONObject previousUser = history.optJSONObject(history.length() - 2);
-    List<ChatBlocks.Block> previous = compose && sameContext && previousUser != null
+    List<ChatBlocks.Block> previous = compose && !design && sameContext && previousUser != null
         && !SystemAssistantRequest.isRequest(previousUser)
         && ChatImages.split(previousUser.optString("content")).images.isEmpty()
         ? ChatBlocks.previousShape(history, query) : List.of();
     String guide = compose ? ChatBlocks.GUIDE : "";
+    if (design) guide += "\n" + ChatBlocks.DESIGN_GUIDE + ChatBlocks.reusableHint(history);
     if (!previous.isEmpty()) {
       // Only kinds enter the hint: old titles, metrics and answer text are not part of it.
       List<String> kinds = new ArrayList<>();
@@ -739,7 +748,7 @@ public final class ChatRunner {
       JSONObject map = structured.optJSONObject("presentation");
       if (!truncated && question.isEmpty() && answer.draft == null && reply.actions.isEmpty()
           && reply.rejected == 0 && !structured.has("collection") && !structured.has("plan")
-          && !structured.has("edit")) {
+          && !structured.has("edit") && (design || ChatBlocks.version(map) == 1)) {
         List<ChatBlocks.Block> blocks = ChatBlocks.parse(answer.text, map);
         if (!blocks.isEmpty() && (previous.isEmpty() || ChatBlocks.sameKinds(previous, blocks)))
           answer.presentation = map.toString();

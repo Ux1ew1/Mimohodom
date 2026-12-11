@@ -5852,6 +5852,66 @@ public final class MainActivity extends Activity
           popup.show();
   }
 
+  private List<ChatBlocks.Block> experimentalChatBlocks(boolean eligible, String shown, JSONObject map) {
+    return eligible && prefs.getBoolean(ChatBlocks.EXPERIMENT, false) && ChatBlocks.version(map) == 2
+        ? ChatBlocks.parse(shown, map) : List.of();
+  }
+
+  private TextView designedHeading(String title) {
+    TextView heading = text(title, 13, GREEN);
+    heading.setTypeface(null, Typeface.BOLD);
+    if (android.os.Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
+    return heading;
+  }
+
+  private void appendDesignedBlocks(LinearLayout parent, List<ChatBlocks.Block> blocks,
+      java.util.function.Function<String, CharSequence> style) {
+    for (int i = 1; i < blocks.size(); i++) {
+      ChatBlocks.Block block = blocks.get(i);
+      TextView body = text("", 14, INK);
+      body.setText(style.apply(block.text()));
+      body.setMovementMethod(LinkMovementMethod.getInstance());
+      body.setLineSpacing(dp(2), 1);
+      gap(parent, 8);
+      switch (block.kind()) {
+        case "fold" -> {
+          TextView toggle = compactButton(block.title(), false, () -> {});
+          toggle.setMinHeight(dp(48));
+          toggle.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+          body.setVisibility(View.GONE);
+          toggle.setCompoundDrawablePadding(dp(8));
+          toggle.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null, new Glyph("down", GREEN, 16), null);
+          toggle.setContentDescription(block.title() + ", свёрнуто");
+          toggle.setOnClickListener(v -> {
+            boolean expand = body.getVisibility() != View.VISIBLE;
+            body.setVisibility(expand ? View.VISIBLE : View.GONE);
+            toggle.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null,
+                new Glyph(expand ? "up" : "down", GREEN, 16), null);
+            toggle.setContentDescription(block.title() + (expand ? ", развёрнуто" : ", свёрнуто"));
+          });
+          parent.addView(toggle);
+          parent.addView(body);
+        }
+        case "aside", "metric", "section", "steps" -> {
+          LinearLayout section = column();
+          if (block.kind().equals("aside") || block.kind().equals("metric")) {
+            section.setPaddingRelative(dp(10), dp(8), dp(10), dp(8));
+            section.setBackground(shape(LIME, 10));
+          }
+          if (block.kind().equals("metric")) {
+            body.setTextSize(24);
+            body.setTypeface(null, Typeface.BOLD);
+          }
+          section.addView(designedHeading(block.title()));
+          gap(section, 3);
+          section.addView(body);
+          parent.addView(section);
+        }
+        default -> parent.addView(body);
+      }
+    }
+  }
+
   private void chatPage() {
     LinearLayout actions = row();
     actions.addView(
@@ -5975,11 +6035,29 @@ public final class MainActivity extends Activity
         body.setLineSpacing(dp(2), 1);
         String said = asked == null ? part.text : asked.text;
         String shown = part.recap ? said.replaceFirst("^Итог\\.?\\s*", "") : said;
+        JSONArray sources = m.getJSONArray("sources");
+        JSONObject layout = ChatBlocks.json(m.optString("presentation"));
+        boolean eligible = !user && !part.recap && pictures.images.isEmpty() && part.facts.isEmpty()
+            && (asked == null || asked.options.isEmpty()) && m.optString("draft").isEmpty();
+        List<ChatBlocks.Block> designBlocks = experimentalChatBlocks(eligible, shown, layout);
+        var designSources = new JSONArray();
+        if (!designBlocks.isEmpty()) for (int j = 0; j < sources.length(); j++) {
+          JSONObject source = sources.optJSONObject(j);
+          long id = source == null ? 0 : source.optLong("id");
+          if (id > 0 && store.aiAllowed(id)) designSources.put(source);
+        }
+        CharSequence first = designBlocks.isEmpty() ? null : styledAnswer(designBlocks.get(0).text(), designSources);
+        if (first != null && first.toString().isBlank()) {
+          designBlocks = List.of();
+          first = null;
+        }
+        if (!designBlocks.isEmpty() && "lead".equals(designBlocks.get(0).kind()))
+          body.setTypeface(null, Typeface.BOLD);
         // Ответы помощника выводим с разметкой, свои сообщения — как есть.
         CharSequence styled =
             user
                 ? linkedAnswer(shown, m.getJSONArray("sources"))
-                : styledAnswer(shown, m.getJSONArray("sources"));
+                : first != null ? first : styledAnswer(shown, sources);
         boolean reveal = revealReply > 0 && revealReply == m.getLong("id") && styled.length() > 0;
         if (!reveal) {
           body.setText(styled);
@@ -6006,8 +6084,13 @@ public final class MainActivity extends Activity
           bubble.addView(messageImages(pictures.images));
           if (!shown.isEmpty()) gap(bubble, 4);
         }
+        if (!designBlocks.isEmpty() && !designBlocks.get(0).title().isEmpty()) {
+          bubble.addView(designedHeading(designBlocks.get(0).title()));
+          gap(bubble, 3);
+        }
         if (!shown.isEmpty() || pictures.images.isEmpty()) bubble.addView(body);
         LinearLayout details = reveal ? column() : bubble;
+        appendDesignedBlocks(details, designBlocks, raw -> styledAnswer(raw, designSources));
         if (!part.facts.isEmpty()) {
           // То, что помощник запомнил из этого сообщения, — серым.
           gap(details, 4);
@@ -6081,7 +6164,6 @@ public final class MainActivity extends Activity
               new LinearLayout.LayoutParams(0, -2, 1));
           details.addView(draftActions);
         }
-        JSONArray sources = m.getJSONArray("sources");
         if (sources.length() > 0) {
           gap(details, 6);
           for (int j = 0; j < sources.length(); j++) {
@@ -9315,6 +9397,14 @@ public final class MainActivity extends Activity
           });
       content.addView(more);
       if (advancedOpen) {
+        Switch design = toggle("Дизайн ответов от ИИ · эксперимент",
+            prefs.getBoolean(ChatBlocks.EXPERIMENT, false));
+        design.setOnCheckedChangeListener((v, checked) ->
+            prefs.edit().putBoolean(ChatBlocks.EXPERIMENT, checked).apply());
+        content.addView(design);
+        secondary(content, "ИИ оформляет некоторые ответы блоками и может повторять удачные "
+            + "композиции в этом чате. Без дополнительных запросов. Выключите, чтобы вернуть обычный вид.");
+        gap(content, 12);
         secondary(content, "Максимальная длина ответа");
         String[] choices = {
           "Коротко — до 300 токенов",

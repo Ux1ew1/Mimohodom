@@ -30,6 +30,7 @@ final class CommandStorageTest {
       importantTaskCommand(store);
       presentationStorage(store);
       composedReply(store);
+      experimentalDesign(store);
       repeatedComposition(store);
     } finally {
       context.deleteDatabase(name);
@@ -102,6 +103,42 @@ final class CommandStorageTest {
     } finally {
       context.deleteDatabase(name);
     }
+  }
+
+  private static void experimentalDesign(Store store) throws Exception {
+    long chat = store.newChat("Сводка");
+    String old = "Итоги апреля.\n\n42 ₽\n\nДетали апреля.";
+    JSONObject map = new JSONObject("""
+        {"v":2,"intent":"summary","blocks":[{"kind":"lead","n":1},
+        {"kind":"metric","n":1,"title":"Показатель апреля"},{"kind":"section","n":1,"title":"Дальше"}]}
+        """);
+    store.message(chat, "user", "Сводка за апрель", new JSONArray());
+    store.message(chat, "assistant", old, new JSONArray(), null, map.toString(), "");
+    store.message(chat, "user", "Другая тема", new JSONArray());
+    store.message(chat, "assistant", "Короткий ответ", new JSONArray());
+    JSONArray history = store.messages(chat);
+    JSONObject fresh = new JSONObject(map.toString());
+    fresh.getJSONArray("blocks").getJSONObject(1).put("title", "Показатель мая");
+    String say = "Итоги мая.\n\n120 ₽\n\nДетали мая.";
+    JSONObject result = new JSONObject().put("say", say).put("presentation", fresh);
+    int[] calls = {0};
+    ChatRunner.AgentCompletion completion = payload -> {
+      calls[0]++;
+      String system = payload.getJSONArray("messages").getJSONObject(0).getString("content");
+      require(system.contains("summary: lead, metric, section") == (calls[0] == 1),
+          "Only the enabled experiment receives the stored shape for a paraphrased repeat");
+      require(!system.contains("42 ₽") && !system.contains("Показатель апреля"),
+          "Saved design prompt does not resurface old content");
+      return providerReply(result, "stop");
+    };
+    Polza.Answer enabled = ChatRunner.agentReply(store, "test", "Подведи итоги мая", history, 0,
+        2000, false, completion, null, true, true, true);
+    require(enabled.text.equals(say) && enabled.presentation.equals(fresh.toString()),
+        "Reusing the stored shape keeps fresh text and labels");
+    Polza.Answer disabled = ChatRunner.agentReply(store, "test", "Подведи итоги мая", history, 0,
+        2000, false, completion, null, true, true, false);
+    require(disabled.text.equals(say) && disabled.presentation.isEmpty() && calls[0] == 2,
+        "Experiment off falls back to Markdown; there is one provider call per answer");
   }
 
   private static void composedReply(Store store) throws Exception {

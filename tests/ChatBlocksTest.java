@@ -24,7 +24,7 @@ final class ChatBlocksTest {
     check(parsed.size() == 3, "accepts a useful composition");
     check(parsed.get(2).text().equals("По записи [[note:42]]."), "preserves note marker");
     check(ChatBlocks.parse("Щётка и масло.\n\n- Щётка\n- Масло", map(1, lead, block("list", 1, null))).size() == 2, "accepts shopping list");
-    check(ChatBlocks.parse(say, map(2, lead, aside, fold)).isEmpty(), "unknown version");
+    check(ChatBlocks.parse(say, map(3, lead, aside, fold)).isEmpty(), "unknown version");
     check(ChatBlocks.parse(say, map(1.0, lead, aside, fold)).isEmpty(), "integer version only");
     check(ChatBlocks.parse(say, map(1, lead, aside)).isEmpty(), "no dropped tail");
     check(ChatBlocks.parse(say, map(1, lead, aside, block("fold", 2, "Расчёт"))).isEmpty(), "no overrun");
@@ -43,6 +43,26 @@ final class ChatBlocksTest {
     history.put(new JSONObject().put("role", "user").put("content", "Другая тема"));
     check(ChatBlocks.previousShape(history, "Сколько чаевых?").isEmpty(), "no reuse across intervening turns");
     check(ChatBlocks.parse(say, map(1, aside, block("text", 1, null), fold)).isEmpty(), "start with main content");
+    String designed = "Сводка расходов.\n\n5 470 ₽\n\n1. Сверить записи\n2. Уточнить остаток\n\nДетали [[note:42]].";
+    var metric = block("metric", 1, "Итого за ноябрь");
+    var steps = block("steps", 1, "Что дальше");
+    var section = block("section", 1, "Расшифровка");
+    var design = map(2, lead, metric, steps, section).put("intent", "summary");
+    check(ChatBlocks.parse(designed, design).size() == 4, "experiment accepts native metric, steps and section");
+    check(ChatBlocks.parse(designed, map(1, lead, metric, steps, section)).isEmpty(), "v1 still rejects new kinds");
+    check(ChatBlocks.parse(designed, map(2, lead, metric, steps, section)).size() == 4, "one-off design needs no intent");
+    check(ChatBlocks.parse(designed, map(2, lead, metric, steps, section).put("intent", "private 42")).isEmpty(), "no arbitrary saved identifiers");
+    check(ChatBlocks.parse(designed.replace("1. Сверить", "- Сверить"), design).isEmpty(), "steps require numbered rows");
+    check(ChatBlocks.parse(designed.replace("5 470 ₽", "Ссылка [[note:42]]"), design).isEmpty(), "metrics cannot absorb a source link");
+    JSONArray designs = new JSONArray().put(new JSONObject().put("role", "assistant").put("content", designed)
+        .put("presentation", design.toString())).put(new JSONObject().put("role", "user").put("content", "Другая тема"))
+        .put(new JSONObject().put("role", "assistant").put("content", "Другой ответ"));
+    String hint = ChatBlocks.reusableHint(designs);
+    check(hint.contains("summary: lead, metric, steps, section"), "reuses a saved design across intervening turns");
+    check(!hint.contains("5 470") && !hint.contains("42") && !hint.contains("Расшифровка"), "sends only design tokens");
+    designs.put(new JSONObject().put("role", "assistant").put("content", "Новая сводка.")
+        .put("presentation", map(2, lead).put("intent", "summary").toString()));
+    check(!ChatBlocks.reusableHint(designs).contains("metric"), "most recent valid design wins per intent");
     System.out.println("ChatBlocksTest OK");
   }
 }
