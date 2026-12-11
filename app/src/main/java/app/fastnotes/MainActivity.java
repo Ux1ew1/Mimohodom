@@ -1141,6 +1141,31 @@ public final class MainActivity extends Activity
     }
   }
 
+  private GradientDrawable dockGlass(int radius, boolean tile) {
+    int[] tint = dark
+        ? (tile ? new int[] {0x345D786E, 0x22415048, 0x2823342D}
+                : new int[] {0xC0385147, 0xB222352D, 0xBE182820})
+        : (tile ? new int[] {0x54FFFFFF, 0x28F0F6ED, 0x385C7C6A}
+                : new int[] {0xDAFFFFFF, 0xCDEBF1E6, 0xD4DBE8DF});
+    GradientDrawable glass = new GradientDrawable(GradientDrawable.Orientation.TL_BR, tint);
+    glass.setCornerRadius(dp(radius));
+    glass.setStroke(dp(1), dark ? (tile ? 0x445C8273 : 0x58638B79)
+        : (tile ? 0x49678471 : 0x59688471));
+    return glass;
+  }
+
+  private RippleDrawable dockKey(boolean create) {
+    GradientDrawable face = dockGlass(14, true);
+    if (create) {
+      face = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+          dark ? new int[] {0xFF358B66, 0xFF25694C} : new int[] {0xFF36795B, 0xFF255D46});
+      face.setCornerRadius(dp(14));
+      face.setStroke(dp(1), 0x6678B897);
+    }
+    return new RippleDrawable(android.content.res.ColorStateList.valueOf(dark ? 0x28FFFFFF : 0x25618470),
+        face, shape(WHITE, 14));
+  }
+
   /** Плавающая панель с тремя вкладками и меню «Ещё». */
   private void bottomNav() {
     // Мягкий переход под панелью. Касания проходят сквозь него к списку.
@@ -1148,16 +1173,14 @@ public final class MainActivity extends Activity
     dockFade.setBackground(
         new GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
-            new int[] {pageColor() & 0x00FFFFFF, pageColor()}));
+            new int[] {pageColor() & 0x00FFFFFF, pageColor() & 0xA0FFFFFF}));
     frame.addView(dockFade, new FrameLayout.LayoutParams(-1, dp(110), Gravity.BOTTOM));
     dock = new FrameLayout(this);
     dock.setClipChildren(false);
     dock.setClipToPadding(false);
     FrameLayout island = new FrameLayout(this);
-    GradientDrawable background = shape(DOCK, 20);
-    background.setStroke(dp(1), LINE);
-    island.setBackground(background);
-    island.setElevation(dp(8));
+    island.setBackground(dockGlass(20, false));
+    island.setElevation(dp(6));
     dock.addView(island, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
 
     int menuSize = 48;
@@ -1169,7 +1192,7 @@ public final class MainActivity extends Activity
     // Подсветка активной вкладки лежит под значками и скользит к новой вкладке.
     int step = itemWidth + itemGap;
     View marker = new View(this);
-    marker.setBackground(shape(LIME, 14));
+    marker.setBackground(shape(dark ? 0x42628373 : 0x667BA389, 14));
     FrameLayout.LayoutParams markerParams = new FrameLayout.LayoutParams(itemWidth, dp(46));
     markerParams.leftMargin = itemGap;
     markerParams.topMargin = dp(9);
@@ -1197,7 +1220,7 @@ public final class MainActivity extends Activity
       item.setScaleType(ImageView.ScaleType.CENTER);
       item.setImageDrawable(new Glyph(icons[i], add ? WHITE : MUTED, 24));
       if (!add) item.setColorFilter(i == (animate ? from : to) ? GREEN : MUTED);
-      item.setBackground(ripple(add ? FILL : android.graphics.Color.TRANSPARENT, 14));
+      item.setBackground(dockKey(add));
       item.setContentDescription(labels[i]);
       item.setFocusable(true);
       item.setClickable(true);
@@ -1215,11 +1238,10 @@ public final class MainActivity extends Activity
     ImageView more = new ImageView(this);
     more.setScaleType(ImageView.ScaleType.CENTER);
     more.setImageDrawable(new Glyph("more", MUTED, 24));
-    GradientDrawable menuBackground = shape(DOCK, 16);
-    menuBackground.setStroke(dp(1), LINE);
     more.setBackground(new RippleDrawable(
-        android.content.res.ColorStateList.valueOf(0x2028634B), menuBackground, null));
-    more.setElevation(dp(8));
+        android.content.res.ColorStateList.valueOf(dark ? 0x28FFFFFF : 0x25618470),
+        dockGlass(16, false), shape(WHITE, 16)));
+    more.setElevation(dp(6));
     more.setContentDescription("Ещё");
     more.setFocusable(true);
     more.setOnClickListener(v -> {
