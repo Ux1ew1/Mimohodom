@@ -2,6 +2,7 @@
 <resources>
     <!-- Добавляйте новые выпуски сверху. Первый элемент выпуска — заголовок. -->
     <array name="changelog">
+        <item>@array/changelog_0_12_2</item>
         <item>@array/changelog_1_12_2</item>
         <item>@array/changelog_0_12_1</item>
         <item>@array/changelog_0_12_0</item>
@@ -18,6 +19,11 @@
         <item>@array/changelog_0_11_1</item>
         <item>@array/changelog_0_11_0</item>
     </array>
+
+    <string-array name="changelog_0_12_2">
+        <item>0.12.2 · Нижняя панель</item>
+        <item>Кнопка «Ещё» с тремя точками теперь стоит отдельно в правом нижнем углу с отступом от края. Панель с тремя вкладками расположена по центру.</item>
+    </string-array>
 
     <string-array name="changelog_1_12_2">
         <item>1.12.2 · Подсказки Агента в открытой заметке</item>
