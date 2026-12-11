@@ -52,6 +52,16 @@ final class ChatLayoutTest {
         glass.recycle();
         require((upper >>> 24) < 225 && (lower >>> 24) < 225 && upper != lower,
             "Island has a translucent face with a subtle light gradient");
+        for (View key : new View[] {notes, add, chats, more}) {
+          Bitmap face = Bitmap.createBitmap(key.getWidth(), key.getHeight(), Bitmap.Config.ARGB_8888);
+          key.getBackground().draw(new Canvas(face));
+          int x = face.getWidth() / 2;
+          int top = face.getPixel(x, 0);
+          int bottom = face.getPixel(x, face.getHeight() - 1);
+          face.recycle();
+          require(android.graphics.Color.green(top) > android.graphics.Color.green(bottom) + 10,
+              "Upper glass rim catches the light: " + key.getContentDescription());
+        }
         View shortcut = find(root, view -> "Открыть журнал помощника".equals(view.getContentDescription()));
         require(shortcut != null && shortcut.isClickable(), "Journal is moved to a dedicated top shortcut");
         require(shortcut.performClick(), "Journal opens");

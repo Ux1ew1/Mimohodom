@@ -1141,29 +1141,57 @@ public final class MainActivity extends Activity
     }
   }
 
-  private GradientDrawable dockGlass(int radius, boolean tile) {
-    int[] tint = dark
-        ? (tile ? new int[] {0x345D786E, 0x22415048, 0x2823342D}
-                : new int[] {0xC0385147, 0xB222352D, 0xBE182820})
-        : (tile ? new int[] {0x54FFFFFF, 0x28F0F6ED, 0x385C7C6A}
-                : new int[] {0xDAFFFFFF, 0xCDEBF1E6, 0xD4DBE8DF});
-    GradientDrawable glass = new GradientDrawable(GradientDrawable.Orientation.TL_BR, tint);
-    glass.setCornerRadius(dp(radius));
-    glass.setStroke(dp(1), dark ? (tile ? 0x445C8273 : 0x58638B79)
-        : (tile ? 0x49678471 : 0x59688471));
+  private enum DockPart { ISLAND, TILE, CREATE, MENU }
+
+  private GradientDrawable dockGlass(DockPart part) {
+    int[] tint = switch (part) {
+      case ISLAND -> dark ? new int[] {0xDC20302A, 0xD31B2924, 0xC815221E}
+                          : new int[] {0xDAFFFFFF, 0xCDEBF1E6, 0xD4DBE8DF};
+      case MENU -> dark ? new int[] {0xDC202D29, 0xD5202E28}
+                        : new int[] {0xDAFFFFFF, 0xD4DBE8DF};
+      case TILE -> dark ? new int[] {0x194F6860, 0x22788980}
+                        : new int[] {0x84FFFFFF, 0x386B8979};
+      case CREATE -> dark ? new int[] {0xFA299B60, 0xF820854F, 0xF7167042}
+                          : new int[] {0xFF36835F, 0xFF216445};
+    };
+    int[] edge = switch (part) {
+      case ISLAND -> dark ? new int[] {0x75609674, 0x463E7350, 0x58447555}
+                          : new int[] {0xEFFFFFFF, 0x59688471, 0x76688471};
+      case CREATE -> new int[] {0x83B4F7CA, 0x363FAE71, 0x3852AF79};
+      default -> dark ? new int[] {0x64BCD2C9, 0x48789387, 0x425D8072}
+                      : new int[] {0xFAFFFFFF, 0x52678471, 0x71678471};
+    };
+    int radius = dp(part == DockPart.ISLAND ? 22 : 14);
+    // Блик сильнее у верхнего левого скругления. Шейдер меняется только при смене размеров.
+    GradientDrawable glass = new GradientDrawable(GradientDrawable.Orientation.TL_BR, tint) {
+      private final Paint rim = new Paint(Paint.ANTI_ALIAS_FLAG);
+      private final RectF outline = new RectF();
+
+      @Override protected void onBoundsChange(Rect bounds) {
+        super.onBoundsChange(bounds);
+        if (bounds.isEmpty()) return;
+        float width = dp(1);
+        outline.set(bounds);
+        outline.inset(width / 2, width / 2);
+        rim.setStyle(Paint.Style.STROKE);
+        rim.setStrokeWidth(width);
+        rim.setShader(new LinearGradient(bounds.left, bounds.top,
+            bounds.left + bounds.height() * 0.45f, bounds.bottom, edge, null, Shader.TileMode.CLAMP));
+      }
+
+      @Override public void draw(Canvas canvas) {
+        super.draw(canvas);
+        float inner = radius - rim.getStrokeWidth() / 2;
+        canvas.drawRoundRect(outline, inner, inner, rim);
+      }
+    };
+    glass.setCornerRadius(radius);
     return glass;
   }
 
-  private RippleDrawable dockKey(boolean create) {
-    GradientDrawable face = dockGlass(14, true);
-    if (create) {
-      face = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-          dark ? new int[] {0xFF358B66, 0xFF25694C} : new int[] {0xFF36795B, 0xFF255D46});
-      face.setCornerRadius(dp(14));
-      face.setStroke(dp(1), 0x6678B897);
-    }
+  private RippleDrawable dockKey(DockPart part) {
     return new RippleDrawable(android.content.res.ColorStateList.valueOf(dark ? 0x28FFFFFF : 0x25618470),
-        face, shape(WHITE, 14));
+        dockGlass(part), shape(WHITE, 14));
   }
 
   /** Плавающая панель с тремя вкладками и меню «Ещё». */
@@ -1179,20 +1207,27 @@ public final class MainActivity extends Activity
     dock.setClipChildren(false);
     dock.setClipToPadding(false);
     FrameLayout island = new FrameLayout(this);
-    island.setBackground(dockGlass(20, false));
+    island.setBackground(dockGlass(DockPart.ISLAND));
+    View glow = new View(this);
+    GradientDrawable halo = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+        new int[] {dark ? 0x6334C978 : 0x44349B66, 0x0034B871});
+    halo.setGradientType(GradientDrawable.RADIAL_GRADIENT);
+    halo.setGradientRadius(dp(39));
+    glow.setBackground(halo);
+    island.addView(glow, new FrameLayout.LayoutParams(dp(88), dp(64), Gravity.CENTER));
     island.setElevation(dp(6));
     dock.addView(island, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
 
-    int menuSize = 48;
+    int menuSize = 46;
     int edgeMargin = 16;
     // У центрированного острова с обеих сторон остаётся место под кнопку и зазор.
     int islandWidth = getResources().getConfiguration().screenWidthDp - 2 * (menuSize + edgeMargin + 8);
     int itemWidth = dp(Math.min(46, Math.max(24, (islandWidth - 16) / 3)));
-    int itemGap = dp(Math.min(14, Math.max(4, (islandWidth - 3 * 46) / 4)));
+    int itemGap = dp(Math.min(15, Math.max(4, (islandWidth - 3 * 46) / 4)));
     // Подсветка активной вкладки лежит под значками и скользит к новой вкладке.
     int step = itemWidth + itemGap;
     View marker = new View(this);
-    marker.setBackground(shape(dark ? 0x42628373 : 0x667BA389, 14));
+    marker.setBackground(shape(dark ? 0x14597569 : 0x667BA389, 14));
     FrameLayout.LayoutParams markerParams = new FrameLayout.LayoutParams(itemWidth, dp(46));
     markerParams.leftMargin = itemGap;
     markerParams.topMargin = dp(9);
@@ -1220,7 +1255,7 @@ public final class MainActivity extends Activity
       item.setScaleType(ImageView.ScaleType.CENTER);
       item.setImageDrawable(new Glyph(icons[i], add ? WHITE : MUTED, 24));
       if (!add) item.setColorFilter(i == (animate ? from : to) ? GREEN : MUTED);
-      item.setBackground(dockKey(add));
+      item.setBackground(dockKey(add ? DockPart.CREATE : DockPart.TILE));
       item.setContentDescription(labels[i]);
       item.setFocusable(true);
       item.setClickable(true);
@@ -1238,9 +1273,7 @@ public final class MainActivity extends Activity
     ImageView more = new ImageView(this);
     more.setScaleType(ImageView.ScaleType.CENTER);
     more.setImageDrawable(new Glyph("more", MUTED, 24));
-    more.setBackground(new RippleDrawable(
-        android.content.res.ColorStateList.valueOf(dark ? 0x28FFFFFF : 0x25618470),
-        dockGlass(16, false), shape(WHITE, 16)));
+    more.setBackground(dockKey(DockPart.MENU));
     more.setElevation(dp(6));
     more.setContentDescription("Ещё");
     more.setFocusable(true);
@@ -1249,8 +1282,8 @@ public final class MainActivity extends Activity
       showDockMenu(v);
     });
     FrameLayout.LayoutParams moreParams =
-        new FrameLayout.LayoutParams(dp(menuSize), dp(menuSize), Gravity.RIGHT | Gravity.CENTER_VERTICAL);
-    moreParams.rightMargin = dp(edgeMargin);
+        new FrameLayout.LayoutParams(dp(menuSize), dp(menuSize), Gravity.CENTER);
+    more.setTranslationX((3 * itemWidth + 4 * itemGap + dp(menuSize)) / 2f + dp(8));
     dock.addView(more, moreParams);
     if (animate) {
       android.animation.ArgbEvaluator argb = new android.animation.ArgbEvaluator();
