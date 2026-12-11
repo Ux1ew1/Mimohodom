@@ -12,9 +12,12 @@ public final class SmokeInstrumentation extends Instrumentation {
   private boolean memoryOnly, assistantSyncOnly, systemAssistantOnly, systemAssistantPanelOnly;
   private boolean chatLayoutOnly, captureChatLayout;
 
+  private boolean managerLayoutOnly;
+
   @Override
   public void onCreate(Bundle args) {
     super.onCreate(args);
+    managerLayoutOnly = "true".equals(args.getString("managerLayoutOnly"));
     chatLayoutOnly = "true".equals(args.getString("chatLayoutOnly"));
     captureChatLayout = "true".equals(args.getString("captureChatLayout"));
     importOnly = "true".equals(args.getString("importOnly"));
@@ -35,9 +38,12 @@ public final class SmokeInstrumentation extends Instrumentation {
     Bundle result = new Bundle();
     if (importOnly || commandOnly || globalSortOnly || updateOnly || cloudUpdateOnly || urgentOnly
         || memoryOnly || assistantSyncOnly || systemAssistantOnly || systemAssistantPanelOnly
-        || chatLayoutOnly) {
+        || chatLayoutOnly || managerLayoutOnly) {
       try {
-        if (chatLayoutOnly) {
+        if (managerLayoutOnly) {
+          ChatLayoutTest.manager(this);
+          result.putString("stream", "PASS: assistant dashboard and separate journal\n");
+        } else if (chatLayoutOnly) {
           ChatLayoutTest.run(this, captureChatLayout);
           result.putString("stream", "PASS: model selector, message bubbles and chat composer\n");
         } else if (systemAssistantPanelOnly) {

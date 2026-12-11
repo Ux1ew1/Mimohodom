@@ -622,6 +622,9 @@ public final class MainActivity extends Activity
       hideKeyboard();
       page = "settings.changelog".equals(page) ? "settings.app" : "settings";
       render();
+    } else if ("manager.journal".equals(page)) {
+      page = "manager";
+      render();
     } else if ("manager".equals(page) || "trash".equals(page)) {
       page = "notes";
       render();
@@ -1042,6 +1045,7 @@ public final class MainActivity extends Activity
       case "notes" -> notes();
       case "today" -> todayPage();
       case "manager" -> managerPage();
+      case "manager.journal" -> managerJournalPage();
       case "trash" -> trashPage();
       case "chats" -> chats();
       case "chat" -> chatPage();
@@ -4872,67 +4876,88 @@ public final class MainActivity extends Activity
 
   private LinearLayout managerReviewPanel() {
     LinearLayout panel = column();
-    panel.setBackground(shape(SURFACE, 14));
-    panel.setPaddingRelative(dp(12), dp(10), dp(12), dp(2));
+    GradientDrawable border = shape(SURFACE, 12);
+    border.setStroke(dp(1), STROKE);
+    panel.setBackground(border);
+    pad(panel, 15);
     analysisStatusView = text(analysisStatusText(), 13, MUTED);
-    analysisStatusView.setCompoundDrawablesRelativeWithIntrinsicBounds(
-        new Glyph("clock", GREEN, 16), null, null, null);
-    analysisStatusView.setCompoundDrawablePadding(dp(6));
+    GradientDrawable indicator = shape(GREEN, 4);
+    indicator.setBounds(0, 0, dp(7), dp(7));
+    analysisStatusView.setCompoundDrawablesRelative(indicator, null, null, null);
+    analysisStatusView.setCompoundDrawablePadding(dp(8));
     panel.addView(analysisStatusView);
-    gap(panel, 6);
-    panel.addView(button("Проверить заметки", true, this::manualAnalysis));
+    gap(panel, 14);
+    TextView check = button("Проверить заметки", true, this::manualAnalysis);
+    check.setBackground(ripple(dark ? GREEN : FILL, 26));
+    if (dark) check.setTextColor(PAPER);
+    panel.addView(check, new LinearLayout.LayoutParams(-1, -2));
     if (prefs.getBoolean("unlimitedAi", false)) {
-      gap(panel, 5);
-      panel.addView(text("Без дневного лимита. Запросы платные", 12, MUTED));
+      gap(panel, 7);
+      TextView cost = text("Без дневного лимита. Запросы платные", 12, MUTED);
+      cost.setGravity(Gravity.CENTER);
+      panel.addView(cost, new LinearLayout.LayoutParams(-1, -2));
     }
+    gap(panel, 5);
     TextView history = quietAction("История проверок", this::showAnalysisLog);
     TextView limit = limitButton();
-    history.setTextSize(13);
-    limit.setTextSize(13);
+    for (TextView link : new TextView[] {history, limit}) {
+      link.setTextSize(13);
+      link.setTextColor(INK);
+      link.setPaddingRelative(0, 0, dp(8), 0);
+      link.setPaintFlags(link.getPaintFlags() | Paint.UNDERLINE_TEXT_FLAG);
+    }
     panel.addView(noteAssistantActions(history, limit));
     return panel;
   }
 
+  private TextView managerPill(String label, boolean primary, Runnable click) {
+    TextView action = quietAction(label, click);
+    action.setTextSize(13);
+    action.setTextColor(primary ? GREEN : MUTED);
+    action.setPaddingRelative(dp(10), 0, dp(10), 0);
+    GradientDrawable border = shape(android.graphics.Color.TRANSPARENT, 11);
+    border.setStroke(dp(1), STROKE);
+    action.setBackground(new RippleDrawable(android.content.res.ColorStateList.valueOf(0x2028634B),
+        border, shape(WHITE, 11)));
+    return action;
+  }
+
   private LinearLayout managerActionPair(String label, Runnable apply, Runnable dismiss) {
-    TextView primary = quietAction(label, apply);
-    primary.setBackground(ripple(noteAssistantFill(), 12));
-    primary.setPaddingRelative(dp(12), dp(6), dp(12), dp(6));
-    primary.setTextSize(13);
-    TextView secondary = quietAction("Не нужно", dismiss);
-    secondary.setTextColor(MUTED);
-    secondary.setTextSize(13);
-    return noteAssistantActions(primary, secondary);
+    return noteAssistantActions(managerPill(label, true, apply), managerPill("Не нужно", false, dismiss));
   }
 
   private LinearLayout managerProposalRow(JSONObject p, ManagerStore manager) {
+    LinearLayout line = row();
+    line.setGravity(Gravity.TOP);
+    line.setPaddingRelative(0, dp(12), 0, dp(12));
     LinearLayout item = column();
-    item.setPaddingRelative(0, dp(8), 0, dp(6));
     String type = p.optString("type");
     boolean plan = "plan".equals(type), question = "clarify".equals(type);
     boolean deck = deckProposal(type);
-    TextView label = text(proposalLabel(p), 12, GREEN);
-    label.setCompoundDrawablesRelativeWithIntrinsicBounds(
-        new Glyph(plan ? "list" : question ? "chat" : deck ? "notes" : "spark", GREEN, 16),
-        null, null, null);
-    label.setCompoundDrawablePadding(dp(6));
-    item.addView(label);
+    TextView icon = text("", 13, MUTED);
+    icon.setCompoundDrawablesRelativeWithIntrinsicBounds(new Glyph(
+        plan ? "list" : question ? "chat" : deck ? "notes" : "spark", MUTED, 19), null, null, null);
+    icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    line.addView(icon, new LinearLayout.LayoutParams(dp(31), dp(24)));
+    line.addView(item, new LinearLayout.LayoutParams(0, -2, 1));
+    item.addView(text(proposalLabel(p), 13, MUTED));
+    gap(item, 3);
     long firstId = ManagerStore.firstSource(p);
     Note note = (plan || question) && firstId > 0 ? store.note(firstId) : null;
     String title = note == null ? p.optString("title").trim() : note.title;
     if (!title.isEmpty()) {
-      TextView name = text(title, 16, INK);
-      name.setTypeface(null, Typeface.BOLD);
-      item.addView(name);
+      item.addView(text(title, 16, INK));
     }
     String reason = p.optString("reason").trim();
     if (!reason.isEmpty() && !reason.equals(title)) item.addView(text(reason, 13, MUTED));
     if (question) {
       clarifyOptions(item, p, manager, this::render);
-      return item;
+      return line;
     }
     if (plan) {
+      gap(item, 5);
       planOfferActions(item, p, manager, this::render, true);
-      return item;
+      return line;
     }
     boolean ready = false;
     if (deck) {
@@ -4973,28 +4998,48 @@ public final class MainActivity extends Activity
         dialog.show();
       }));
     }
-    return item;
+    return line;
+  }
+
+  private LinearLayout managerToolbar(String backLabel, Runnable action) {
+    LinearLayout toolbar = row();
+    toolbar.setGravity(Gravity.CENTER_VERTICAL);
+    TextView back = managerToolbarAction("back", backLabel, action);
+    toolbar.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
+    toolbar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+    return toolbar;
+  }
+
+  private TextView managerToolbarAction(String icon, String label, Runnable action) {
+    TextView control = quietAction("", action);
+    control.setPadding(0, 0, 0, 0);
+    control.setGravity(Gravity.CENTER);
+    // Center the glyph on the full touch area, rather than a compound drawable at its edge.
+    String marker = "\uFFFC";
+    android.text.SpannableString symbol = new android.text.SpannableString(marker);
+    Glyph glyph = new Glyph(icon, MUTED, 22);
+    glyph.setBounds(0, 0, dp(22), dp(22));
+    symbol.setSpan(new android.text.style.ImageSpan(glyph, android.text.style.ImageSpan.ALIGN_CENTER),
+        0, marker.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+    control.setText(symbol);
+    control.setContentDescription(label);
+    return control;
   }
 
   private void managerPage() {
-    LinearLayout header = row();
-    TextView back =
-        quietAction(
-            "",
-            () -> {
-              page = "notes";
-              render();
-            });
-    back.setCompoundDrawablesWithIntrinsicBounds(new Glyph("back", GREEN, 22), null, null, null);
-    back.setContentDescription("Назад к заметкам");
-    header.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
-    header.setGravity(Gravity.CENTER_VERTICAL);
-    TextView title = text("Помощник", 29, INK);
+    LinearLayout toolbar = managerToolbar("Назад к заметкам", this::onBackPressed);
+    TextView journal = managerToolbarAction("list", "Открыть журнал помощника", () -> {
+      page = "manager.journal";
+      render();
+    });
+    toolbar.addView(journal, new LinearLayout.LayoutParams(dp(48), dp(48)));
+    content.addView(toolbar);
+    gap(content, 9);
+    TextView title = text("Помощник", 32, INK);
     if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
-    title.setTypeface(Typeface.create("serif", Typeface.NORMAL));
-    header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-    content.addView(header);
-    gap(content, 8);
+    title.setTypeface(Typeface.create("serif", Typeface.BOLD));
+    content.addView(title);
+    gap(content, 17);
     content.addView(managerReviewPanel());
     gap(content, 18);
     ManagerStore manager = new ManagerStore(store);
@@ -5004,26 +5049,34 @@ public final class MainActivity extends Activity
     TextView heading = text("Предложения", 18, INK);
     heading.setTypeface(null, Typeface.BOLD);
     if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
-    inboxHeader.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
+    inboxHeader.addView(heading, new LinearLayout.LayoutParams(-2, -2));
     TextView count = text(String.valueOf(proposals.size()), 13, GREEN);
     count.setContentDescription("Предложений: " + proposals.size());
     count.setBackground(shape(noteAssistantFill(), 12));
     count.setPaddingRelative(dp(10), dp(3), dp(10), dp(3));
-    inboxHeader.addView(count, new LinearLayout.LayoutParams(-2, -2));
+    LinearLayout.LayoutParams countParams = new LinearLayout.LayoutParams(-2, -2);
+    countParams.setMarginStart(dp(8));
+    inboxHeader.addView(count, countParams);
     content.addView(inboxHeader);
     gap(content, 6);
     if (proposals.isEmpty()) {
       secondary(content, "Пока нет предложений. Проверка ищет общие темы, дубли и дела в ваших заметках.");
     }
-    for (JSONObject p : proposals) {
-      View divider = new View(this);
-      divider.setBackgroundColor(STROKE);
-      content.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
-      content.addView(managerProposalRow(p, manager));
+    for (int i = 0; i < proposals.size(); i++) {
+      if (i > 0) {
+        View divider = new View(this);
+        divider.setBackgroundColor(LINE);
+        content.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
+      }
+      content.addView(managerProposalRow(proposals.get(i), manager));
     }
-    gap(content, 24);
-    TextView journalTitle = text("Журнал помощника", 18, INK);
-    journalTitle.setTypeface(null, Typeface.BOLD);
+  }
+
+  private void managerJournalPage() {
+    content.addView(managerToolbar("Назад к помощнику", this::onBackPressed));
+    gap(content, 9);
+    TextView journalTitle = text("Журнал помощника", 29, INK);
+    journalTitle.setTypeface(Typeface.create("serif", Typeface.BOLD));
     if (Build.VERSION.SDK_INT >= 28) journalTitle.setAccessibilityHeading(true);
     content.addView(journalTitle);
     secondary(

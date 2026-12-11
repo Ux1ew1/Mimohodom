@@ -22,6 +22,37 @@ import org.json.JSONObject;
 final class ChatLayoutTest {
   private ChatLayoutTest() {}
 
+  static void manager(Instrumentation instrumentation) throws Exception {
+    Context context = instrumentation.getTargetContext();
+    require("app.fastnotes.chatuiverify".equals(context.getPackageName()), "Dedicated test variant only");
+    MainActivity screen = (MainActivity) instrumentation.startActivitySync(new Intent(context, MainActivity.class)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("manager", true));
+    try {
+      instrumentation.waitForIdleSync();
+      FutureTask<Void> checks = new FutureTask<>(() -> {
+        View root = screen.getWindow().getDecorView();
+        TextView title = text(root, "Помощник");
+        TextView run = text(root, "Проверить заметки");
+        require(title.getHeight() > 0 && run.getWidth() > 0 && run.isClickable(), "Dashboard has its title and check action");
+        text(root, "История проверок");
+        text(root, "Предложения");
+        View shortcut = find(root, view -> "Открыть журнал помощника".equals(view.getContentDescription()));
+        require(shortcut != null && shortcut.isClickable(), "Journal is moved to a dedicated top shortcut");
+        require(shortcut.performClick(), "Journal opens");
+        text(root, "Журнал помощника");
+        require(find(root, view -> view instanceof TextView value && "Предложения".contentEquals(value.getText())) == null,
+            "Journal is not part of the proposal list");
+        screen.onBackPressed();
+        text(root, "Предложения");
+        return null;
+      });
+      instrumentation.runOnMainSync(checks);
+      checks.get();
+    } finally {
+      instrumentation.runOnMainSync(screen::finish);
+    }
+  }
+
   static void run(Instrumentation instrumentation, boolean capture) throws Exception {
     Context context = instrumentation.getTargetContext();
     require("app.fastnotes.chatuiverify".equals(context.getPackageName()),
