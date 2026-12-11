@@ -1139,8 +1139,6 @@ public final class MainActivity extends Activity
 
   /** Плавающая панель с тремя вкладками и меню «Ещё». */
   private void bottomNav() {
-    dock = null;
-    dockFade = null;
     // Мягкий переход под панелью. Касания проходят сквозь него к списку.
     dockFade = new View(this);
     dockFade.setBackground(
@@ -1149,21 +1147,32 @@ public final class MainActivity extends Activity
             new int[] {pageColor() & 0x00FFFFFF, pageColor()}));
     frame.addView(dockFade, new FrameLayout.LayoutParams(-1, dp(110), Gravity.BOTTOM));
     dock = new FrameLayout(this);
+    dock.setClipChildren(false);
+    dock.setClipToPadding(false);
+    FrameLayout island = new FrameLayout(this);
     GradientDrawable background = shape(DOCK, 20);
     background.setStroke(dp(1), LINE);
-    dock.setBackground(background);
-    dock.setElevation(dp(8));
+    island.setBackground(background);
+    island.setElevation(dp(8));
+    dock.addView(island, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+
+    int menuSize = 48;
+    int edgeMargin = 16;
+    // У центрированного острова с обеих сторон остаётся место под кнопку и зазор.
+    int islandWidth = getResources().getConfiguration().screenWidthDp - 2 * (menuSize + edgeMargin + 8);
+    int itemWidth = dp(Math.min(46, Math.max(24, (islandWidth - 16) / 3)));
+    int itemGap = dp(Math.min(14, Math.max(4, (islandWidth - 3 * 46) / 4)));
     // Подсветка активной вкладки лежит под значками и скользит к новой вкладке.
-    int step = dp(60);
+    int step = itemWidth + itemGap;
     View marker = new View(this);
     marker.setBackground(shape(LIME, 14));
-    FrameLayout.LayoutParams markerParams = new FrameLayout.LayoutParams(dp(46), dp(46));
-    markerParams.leftMargin = dp(14);
+    FrameLayout.LayoutParams markerParams = new FrameLayout.LayoutParams(itemWidth, dp(46));
+    markerParams.leftMargin = itemGap;
     markerParams.topMargin = dp(9);
-    dock.addView(marker, markerParams);
+    island.addView(marker, markerParams);
     LinearLayout items = row();
-    items.setPadding(dp(14), dp(9), dp(14), dp(9));
-    dock.addView(items, new FrameLayout.LayoutParams(-2, -2));
+    items.setPadding(itemGap, dp(9), itemGap, dp(9));
+    island.addView(items, new FrameLayout.LayoutParams(-2, -2));
     // Настройки (вкладка 3) вне панели: подсветка гаснет и ничего не выделено (индекс -1).
     final int to = tab < 3 && !"today".equals(page) ? tab : -1;
     final int from = lastDockTab == -2 ? to : lastDockTab;
@@ -1194,24 +1203,29 @@ public final class MainActivity extends Activity
             buzz(0);
             animateNavigate(target);
           });
-      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(46), dp(46));
-      if (i > 0) lp.leftMargin = dp(14);
+      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(itemWidth, dp(46));
+      if (i > 0) lp.leftMargin = itemGap;
       items.addView(item, lp);
       views[i] = item;
     }
     ImageView more = new ImageView(this);
     more.setScaleType(ImageView.ScaleType.CENTER);
     more.setImageDrawable(new Glyph("more", MUTED, 24));
-    more.setBackground(ripple(android.graphics.Color.TRANSPARENT, 14));
+    GradientDrawable menuBackground = shape(DOCK, 16);
+    menuBackground.setStroke(dp(1), LINE);
+    more.setBackground(new RippleDrawable(
+        android.content.res.ColorStateList.valueOf(0x2028634B), menuBackground, null));
+    more.setElevation(dp(8));
     more.setContentDescription("Ещё");
     more.setFocusable(true);
     more.setOnClickListener(v -> {
       buzz(0);
       showDockMenu(v);
     });
-    LinearLayout.LayoutParams moreParams = new LinearLayout.LayoutParams(dp(46), dp(46));
-    moreParams.leftMargin = dp(14);
-    items.addView(more, moreParams);
+    FrameLayout.LayoutParams moreParams =
+        new FrameLayout.LayoutParams(dp(menuSize), dp(menuSize), Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+    moreParams.rightMargin = dp(edgeMargin);
+    dock.addView(more, moreParams);
     if (animate) {
       android.animation.ArgbEvaluator argb = new android.animation.ArgbEvaluator();
       android.animation.ValueAnimator slide = android.animation.ValueAnimator.ofFloat(0, 1);
@@ -1230,8 +1244,7 @@ public final class MainActivity extends Activity
       slide.start();
     }
     lastDockTab = to;
-    frame.addView(
-        dock, new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+    frame.addView(dock, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
     placeDock();
   }
 
@@ -1264,6 +1277,8 @@ public final class MainActivity extends Activity
     FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) dock.getLayoutParams();
     lp.bottomMargin = navInset + dp(16);
     dock.setLayoutParams(lp);
+    int sideInset = Math.max(root.getPaddingLeft(), root.getPaddingRight());
+    dock.setPadding(sideInset, 0, sideInset, 0);
     FrameLayout.LayoutParams fade = (FrameLayout.LayoutParams) dockFade.getLayoutParams();
     fade.height = dp(110) + navInset;
     dockFade.setLayoutParams(fade);
