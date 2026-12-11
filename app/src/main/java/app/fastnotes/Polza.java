@@ -53,6 +53,7 @@ public final class Polza {
 
   public static final class Answer {
     public String text, usage;
+    String presentation = "", requestDetails = "";
     public JSONArray sources;
     public boolean cached;
     public JSONObject draft;

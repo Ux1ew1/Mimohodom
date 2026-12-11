@@ -92,7 +92,7 @@ final class ChatBlocks {
 
   private static String key(String raw) {
     return java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFC)
-        .toLowerCase(java.util.Locale.ROOT).replaceAll("(?U)\\s+", " ").trim()
+        .toLowerCase(java.util.Locale.ROOT).replaceAll("[\\s\\p{Z}]+", " ").trim()
         .replaceFirst("[.!?]+$", "").trim();
   }
 

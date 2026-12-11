@@ -146,7 +146,9 @@ public final class ChatRunner {
             if (query.startsWith(ReminderBatch.REQUEST) && reminderSource > 0
                 && !store.aiAllowed(reminderSource))
               throw new java.io.IOException("Заметка недоступна для ИИ.");
+            int historySize = history.length();
             history = store.aiHistory(history);
+            boolean sameContext = historySize == history.length();
             if (ChatOrigin.PLAN.equals(origin) && planNote <= 0)
               throw new java.io.IOException("Заметка этого чата недоступна.");
             if (planNote > 0 && (local || ChatOrigin.PLAN.equals(origin))) {
@@ -209,7 +211,8 @@ public final class ChatRunner {
                 && (chatImages.isEmpty() || planNote > 0)) {
               if (chatImages.isEmpty()) memory = new AgentMemory(store).new Session(messageId, query);
               answer = agentReply(store, model, query, history, planNote, maxTokens, checkin,
-                  payload -> store.complete(key, payload), memory);
+                  payload -> store.complete(key, payload), memory, savedMessage == 0 && chatImages.isEmpty(),
+                  sameContext);
             } else {
               // Диалог, начатый помощником: он продолжает расспрашивать по ситуации.
               String guidance = checkin ? CheckIn.followUp(local) : "";
@@ -360,7 +363,8 @@ public final class ChatRunner {
                     checkin ? ChatMemo.attach(answer.text, answer.facts) : answer.text,
                     answer.sources,
                     // Предложение создать напоминания по датам хранится там же, где черновик.
-                    answer.reminders != null ? answer.reminders : answer.draft);
+                    answer.reminders != null ? answer.reminders : answer.draft,
+                    answer.presentation, answer.requestDetails);
                 if (memory != null) memory.save();
                 if (memoNote > 0) {
                   List<String> bodies = new ArrayList<>();
@@ -497,9 +501,26 @@ public final class ChatRunner {
   static Polza.Answer agentReply(Store store, String model, String query, JSONArray history,
       long linked, int maxTokens, boolean checkin, AgentCompletion completion,
       AgentMemory.Session memory) throws Exception {
+    return agentReply(store, model, query, history, linked, maxTokens, checkin, completion, memory, true);
+  }
+
+  static Polza.Answer agentReply(Store store, String model, String query, JSONArray history,
+      long linked, int maxTokens, boolean checkin, AgentCompletion completion,
+      AgentMemory.Session memory, boolean allowPresentation) throws Exception {
+    return agentReply(store, model, query, history, linked, maxTokens, checkin, completion, memory,
+        allowPresentation, true);
+  }
+
+  static Polza.Answer agentReply(Store store, String model, String query, JSONArray history,
+      long linked, int maxTokens, boolean checkin, AgentCompletion completion,
+      AgentMemory.Session memory, boolean allowPresentation, boolean sameContext) throws Exception {
     long now = System.currentTimeMillis();
     java.time.ZoneId zone = java.time.ZoneId.systemDefault();
     if (CommandAnalysis.wantsDuplicates(query)) return duplicatesReply(store, query, now);
+    // Also guard direct calls and changes in source access since send() first checked history.
+    int historySize = history.length();
+    history = store.aiHistory(history);
+    sameContext = sameContext && historySize == history.length();
     String reminder = checkin ? reminderRequest(query, history) : "";
     Note targetNote = reminder.isEmpty() ? null : reminderTarget(store, linked, query);
     if (!reminder.isEmpty() && targetNote == null) return askReminderTarget();
@@ -584,7 +605,23 @@ public final class ChatRunner {
     String prompt = targetNote == null ? query : reminder
         + "\nЦелевая заметка явно определена, ID " + targetNote.id
         + ". Верни только действие remind для этой заметки и нужного времени.";
-    AgentChatPrompt.payload(payload, prompt, turns, data, maxTokens);
+    boolean compose = allowPresentation && !checkin && reminder.isEmpty() && !PlanChat.START.equals(query);
+    JSONObject previousUser = history.optJSONObject(history.length() - 2);
+    List<ChatBlocks.Block> previous = compose && sameContext && previousUser != null
+        && !SystemAssistantRequest.isRequest(previousUser)
+        && ChatImages.split(previousUser.optString("content")).images.isEmpty()
+        ? ChatBlocks.previousShape(history, query) : List.of();
+    String guide = compose ? ChatBlocks.GUIDE : "";
+    if (!previous.isEmpty()) {
+      // Only kinds enter the hint: old titles, metrics and answer text are not part of it.
+      List<String> kinds = new ArrayList<>();
+      for (ChatBlocks.Block block : previous) kinds.add(block.kind());
+      guide += "\nТот же вопрос в этом чате: используй тот же порядок видов блоков ["
+          + String.join(", ", kinds) + "] и подбери n под новый say. Обнови факты по текущим данным. "
+          + "Если этот порядок больше не подходит, например данных больше нет или нужно уточнение, "
+          + "верни обычный say/question.";
+    }
+    AgentChatPrompt.payload(payload, prompt, turns, data, maxTokens, guide);
     JSONObject response = completion.send(payload);
     CommandAnalysis.Reply reply;
     String raw;
@@ -697,6 +734,17 @@ public final class ChatRunner {
     if (truncated)
       answer.text += "\n\nОтвет сокращён по лимиту. Можно увеличить длину ответа в настройках.";
     answer.usage = agentUsage(model, response);
+    if (compose) {
+      answer.requestDetails = answer.usage;
+      JSONObject map = structured.optJSONObject("presentation");
+      if (!truncated && question.isEmpty() && answer.draft == null && reply.actions.isEmpty()
+          && reply.rejected == 0 && !structured.has("collection") && !structured.has("plan")
+          && !structured.has("edit")) {
+        List<ChatBlocks.Block> blocks = ChatBlocks.parse(answer.text, map);
+        if (!blocks.isEmpty() && (previous.isEmpty() || ChatBlocks.sameKinds(previous, blocks)))
+          answer.presentation = map.toString();
+      }
+    }
     return answer;
   }
 

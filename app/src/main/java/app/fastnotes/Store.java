@@ -23,7 +23,7 @@ public final class Store extends SQLiteOpenHelper implements Polza.Memory {
   }
 
   private Store(Context context, String name, boolean local) {
-    super(context, name, null, 26);
+    super(context, name, null, 27);
     appContext = context.getApplicationContext();
     this.local = local;
     setWriteAheadLoggingEnabled(true);
@@ -93,6 +93,7 @@ public final class Store extends SQLiteOpenHelper implements Polza.Memory {
     addImportantSync(db);
     AgentMemory.create(db);
     AssistantSync.create(db);
+    createMessagePresentation(db);
   }
 
   @Override
@@ -147,6 +148,13 @@ public final class Store extends SQLiteOpenHelper implements Polza.Memory {
       db.execSQL("UPDATE sync_meta SET seq=max(seq,(SELECT coalesce(max(sync_seq),0) FROM notes)),"
           + " hlc=max(hlc,(SELECT coalesce(max(sync_ts),0) FROM notes)) WHERE id=1");
     }
+    if (oldV < 27) createMessagePresentation(db);
+  }
+
+  private static void createMessagePresentation(SQLiteDatabase db) {
+    db.execSQL("CREATE TABLE IF NOT EXISTS message_presentation("
+        + "message INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,"
+        + "layout TEXT NOT NULL DEFAULT '', request_details TEXT NOT NULL DEFAULT '')");
   }
 
   private void addImportantSync(SQLiteDatabase db) {
@@ -1809,12 +1817,35 @@ public final class Store extends SQLiteOpenHelper implements Polza.Memory {
     return getWritableDatabase().insertOrThrow("messages", null, v);
   }
 
+  long message(long chat, String role, String body, JSONArray sources, JSONObject draft,
+      String presentation, String requestDetails) {
+    if (!"assistant".equals(role) || (presentation.isEmpty() && requestDetails.isEmpty()))
+      return message(chat, role, body, sources, draft);
+    SQLiteDatabase db = getWritableDatabase();
+    db.beginTransaction();
+    try {
+      long id = message(chat, role, body, sources, draft);
+      ContentValues meta = new ContentValues();
+      meta.put("message", id);
+      meta.put("layout", presentation);
+      meta.put("request_details", requestDetails);
+      db.insertOrThrow("message_presentation", null, meta);
+      db.setTransactionSuccessful();
+      return id;
+    } finally {
+      db.endTransaction();
+    }
+  }
+
   public JSONArray messages(long chat) {
     JSONArray a = new JSONArray();
     try (Cursor c =
         getReadableDatabase()
             .rawQuery(
-                "SELECT role,body,sources,id,draft FROM messages WHERE chat=? ORDER BY created,id",
+                "SELECT m.role,m.body,m.sources,m.id,m.draft,COALESCE(p.layout,''),"
+                    + "COALESCE(p.request_details,'') FROM messages m"
+                    + " LEFT JOIN message_presentation p ON p.message=m.id"
+                    + " WHERE m.chat=? ORDER BY m.created,m.id",
                 new String[] {"" + chat})) {
       while (c.moveToNext()) {
         try {
@@ -1824,6 +1855,8 @@ public final class Store extends SQLiteOpenHelper implements Polza.Memory {
                   .put("content", c.getString(1))
                   .put("id", c.getLong(3))
                   .put("draft", c.getString(4))
+                  .put("presentation", c.getString(5))
+                  .put("request_details", c.getString(6))
                   .put("sources", new JSONArray(c.getString(2))));
         } catch (JSONException e) {
           throw new IllegalStateException(e);

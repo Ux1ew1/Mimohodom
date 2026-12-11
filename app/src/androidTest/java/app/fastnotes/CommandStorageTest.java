@@ -28,12 +28,264 @@ final class CommandStorageTest {
       scopedPlan(store);
       checkInReminders(store);
       importantTaskCommand(store);
+      presentationStorage(store);
+      composedReply(store);
+      repeatedComposition(store);
     } finally {
       context.deleteDatabase(name);
     }
     collectionDialogue(context);
     reviewQueue(context);
+    presentationUpgrade(context);
     return checks;
+  }
+
+  private static void presentationStorage(Store store) throws Exception {
+    long chat = store.newChat("Компоновка ответа");
+    String body = "Итог **5 470 ₽**.\n\nПодробный расчёт.";
+    store.message(chat, "assistant", body, new JSONArray());
+    JSONObject legacy = store.messages(chat).getJSONObject(0);
+    require(body.equals(legacy.getString("content")) && legacy.getString("presentation").isEmpty()
+        && legacy.getString("request_details").isEmpty(), "Legacy messages have no local sidecar");
+
+    String map = presentationMap("Расчёт").toString();
+    String details = "test · 100 токенов · 0.01 ₽";
+    long reply = store.message(chat, "assistant", body, new JSONArray(), null, map, details);
+    JSONObject saved = store.messages(chat).getJSONObject(1);
+    require(saved.getLong("id") == reply && saved.getString("content").equals(body)
+        && saved.getString("presentation").equals(map) && saved.getString("request_details").equals(details)
+        && saved.getString("draft").isEmpty(), "Sidecar round trips without replacing Markdown or draft");
+
+    List<SyncRecord> records = new SqliteSyncStore(store).collect(0, "test-peer", 100, true).records;
+    require(records.stream().filter(record -> "message".equals(record.kind) && body.equals(record.body)).count() == 2
+        && records.stream().noneMatch(record -> record.toJson().has("presentation")
+            || record.toJson().has("request_details")), "Sync retains the full body but not local metadata");
+
+    long user = store.message(chat, "user", "Вопрос", new JSONArray(), null, map, details);
+    require(presentationCount(store, user) == 0, "User messages cannot acquire an assistant sidecar");
+    store.deleteChat(chat);
+    require(presentationCount(store, reply) == 0, "Deleting the chat cascades to its presentation");
+  }
+
+  private static int presentationCount(Store store, long message) {
+    try (Cursor c = store.getReadableDatabase().rawQuery(
+        "SELECT COUNT(*) FROM message_presentation WHERE message=?",
+        new String[] {Long.toString(message)})) {
+      c.moveToFirst();
+      return c.getInt(0);
+    }
+  }
+
+  private static JSONObject presentationMap(String title) throws Exception {
+    return new JSONObject().put("v", 1).put("blocks", new JSONArray()
+        .put(new JSONObject().put("kind", "lead").put("n", 1))
+        .put(new JSONObject().put("kind", "fold").put("n", 1).put("title", title)));
+  }
+
+  private static void presentationUpgrade(Context context) throws Exception {
+    String name = "presentation-upgrade-test-" + System.nanoTime() + ".db";
+    String body = "Markdown до обновления\n\n- Детали";
+    try {
+      long chat;
+      try (Store store = new Store(context, name)) {
+        chat = store.newChat("SQLite v26");
+        store.message(chat, "assistant", body, new JSONArray());
+        store.getWritableDatabase().execSQL("DROP TABLE message_presentation");
+        store.getWritableDatabase().setVersion(26);
+      }
+      try (Store store = new Store(context, name)) {
+        JSONObject upgraded = store.messages(chat).getJSONObject(0);
+        require(store.getReadableDatabase().getVersion() == 27 && body.equals(upgraded.getString("content"))
+            && upgraded.getString("presentation").isEmpty() && upgraded.getString("request_details").isEmpty(),
+            "Opening a v26 database migrates it without backfilling metadata or changing the old body");
+      }
+    } finally {
+      context.deleteDatabase(name);
+    }
+  }
+
+  private static void composedReply(Store store) throws Exception {
+    String query = "Сколько чаевых за ноябрь?";
+    String sourceBody = "За ноябрь записано 5 470 ₽";
+    long source = store.save(0, "Чаевые за ноябрь", sourceBody, 0);
+    String say = "Итог **5 470 ₽**.\n\nПодробный расчёт по [[note:" + source + "]].";
+    JSONObject map = presentationMap("Расчёт");
+    JSONObject result = new JSONObject().put("say", say).put("question", "")
+        .put("actions", new JSONArray()).put("presentation", map);
+    int[] calls = {0};
+    Polza.Answer answer = ChatRunner.agentReply(store, "test", query, new JSONArray(), source, 2000,
+        payload -> {
+          calls[0]++;
+          JSONArray messages = payload.getJSONArray("messages");
+          require(messages.getJSONObject(0).getString("content").contains("presentation"),
+              "Ordinary cloud chat advertises optional composition in the original request");
+          String user = messages.getJSONObject(messages.length() - 1).getString("content");
+          require(user.startsWith(query + "\n") && user.contains(sourceBody),
+              "Query and selected notes stay in user data");
+          return providerReply(result, "stop");
+        });
+    require(calls[0] == 1, "Composition makes only one provider call");
+    require(answer.text.equals(say) && answer.presentation.equals(map.toString())
+        && answer.requestDetails.equals("test · 100 токенов · 0.01 ₽") && answer.draft == null,
+        "Valid composition preserves the full Markdown and provider-reported usage");
+    require(answer.sources.getJSONObject(0).getLong("id") == source
+        && !answer.sources.getJSONObject(0).getBoolean("contextOnly"), "Inline citation stays visible");
+
+    result.put("question", "Какой период уточнить?");
+    answer = variedReply(store, query, source, result, "stop");
+    require(answer.presentation.isEmpty() && answer.draft == null
+        && answer.text.equals(say + "\n\nКакой период уточнить?"), "Clarification keeps both original texts");
+    result.remove("question");
+
+    result.put("actions", new JSONArray().put(new JSONObject().put("action", "create")
+        .put("title", "Черновик записи").put("body", "Текст черновика")));
+    answer = variedReply(store, query, source, result, "stop");
+    require(answer.presentation.isEmpty() && CommandDraft.isDraft(answer.draft)
+        && answer.text.equals(say), "Actions still produce the original confirmation draft");
+    result.put("actions", new JSONArray().put(new JSONObject().put("action", "unsupported")));
+    answer = variedReply(store, query, source, result, "stop");
+    require(answer.presentation.isEmpty() && answer.draft == null && answer.text.contains("недопустимые"),
+        "Rejected actions keep their diagnostic");
+    result.remove("actions");
+
+    result.put("plan", new JSONObject().put("nodes", new JSONArray().put(new JSONObject()
+        .put("kind", "step").put("text", "Проверить суммы"))));
+    answer = variedReply(store, query, source, result, "stop");
+    require(answer.presentation.isEmpty() && answer.draft != null && answer.draft.has("plan")
+        && answer.text.equals(say), "Plan preview is unchanged");
+    result.remove("plan");
+
+    result.put("edit", new JSONObject().put("append", "Добавить разбивку"));
+    answer = variedReply(store, query, source, result, "stop");
+    require(answer.presentation.isEmpty() && answer.draft != null && answer.draft.has("edit")
+        && answer.text.equals(say), "Edit preview is unchanged");
+    result.remove("edit");
+
+    result.put("collection", new JSONObject().put("title", "Чаевые").put("body", sourceBody)
+        .put("sources", new JSONArray().put(source)));
+    answer = variedReply(store, query, source, result, "stop");
+    require(answer.presentation.isEmpty() && answer.draft != null
+        && CollectionDraft.KIND.equals(answer.draft.optString("kind")) && answer.text.equals(say),
+        "Collection preview is unchanged");
+    result.remove("collection");
+
+    answer = variedReply(store, query, source, result, "length");
+    require(answer.presentation.isEmpty() && answer.text.startsWith(say)
+        && answer.text.contains("Ответ сокращён по лимиту"), "Truncation warning remains visible in Markdown");
+
+    result.put("presentation", new JSONObject().put("v", 9));
+    answer = variedReply(store, query, source, result, "stop");
+    require(answer.presentation.isEmpty() && answer.draft == null && answer.text.equals(say),
+        "Invalid presentation discards only the map");
+    result.put("presentation", map);
+
+    answer = ChatRunner.agentReply(store, "test", query, new JSONArray(), source, 2000, false,
+        payload -> {
+          require(AgentChatPrompt.SYSTEM.equals(payload.getJSONArray("messages").getJSONObject(0)
+              .getString("content")), "Opt-out preserves the old prompt verbatim");
+          return providerReply(result, "stop");
+        }, null, false);
+    require(answer.presentation.isEmpty() && answer.requestDetails.isEmpty() && answer.text.equals(say)
+        && answer.usage.contains("100 токенов"), "Opt-out preserves plain answer and legacy usage");
+  }
+
+  private static Polza.Answer variedReply(Store store, String query, long linked, JSONObject result,
+      String finishReason) throws Exception {
+    return ChatRunner.agentReply(store, "test", query, new JSONArray(), linked, 2000,
+        payload -> providerReply(result, finishReason));
+  }
+
+  private static JSONObject providerReply(JSONObject result, String finish) throws Exception {
+    return new JSONObject().put("choices", new JSONArray().put(new JSONObject()
+        .put("finish_reason", finish).put("message", new JSONObject().put("content", result.toString()))))
+        .put("usage", new JSONObject().put("total_tokens", 100).put("cost_rub", "0.01"));
+  }
+
+  private static void repeatedComposition(Store store) throws Exception {
+    String query = "Сколько чаевых за 30 ноября?";
+    String repeat = "  СКОЛЬКО  чаевых за 30 ноября ? ";
+    String oldSay = "Старый итог: 111 ₽.\n\nПодробности прошлого расчёта.";
+    String newSay = "Новый итог: 222 ₽.\n\nПодробности нового расчёта.";
+    String privateTitle = "Закрытый заголовок";
+    String privateDetails = "private-usage-marker";
+    JSONObject oldMap = presentationMap(privateTitle);
+    JSONObject newMap = presentationMap("Новый расчёт");
+    JSONObject result = new JSONObject().put("say", newSay).put("presentation", newMap);
+    long chat = store.newChat("Повтор расчёта");
+    store.message(chat, "user", query, new JSONArray());
+    store.message(chat, "assistant", oldSay, new JSONArray(), null, oldMap.toString(), privateDetails);
+    JSONArray history = store.messages(chat);
+    JSONObject user = history.getJSONObject(0), prior = history.getJSONObject(1);
+
+    Polza.Answer answer = repeatReply(store, repeat, history, true, true, true, result);
+    require(answer.text.equals(newSay) && answer.presentation.equals(newMap.toString()),
+        "A normalized repeat preserves kinds but accepts freshly generated facts and titles");
+
+    JSONObject differentKinds = presentationMap("Не тот блок");
+    differentKinds.getJSONArray("blocks").getJSONObject(1).put("kind", "aside");
+    result.put("presentation", differentKinds);
+    answer = repeatReply(store, repeat, history, true, true, true, result);
+    require(answer.text.equals(newSay) && answer.presentation.isEmpty(),
+        "A mismatched repeat renders fresh Markdown without retrying");
+    result.put("presentation", newMap);
+
+    repeatReply(store, "Сколько чаевых за 31 ноября?", history, true, true, false, result);
+    repeatReply(store, "Сколько чаевых, за 30 ноября?", history, true, true, false, result);
+    repeatReply(store, repeat, store.messages(store.newChat("Другой чат")), true, true, false, result);
+    repeatReply(store, repeat, history, false, true, false, result);
+    repeatReply(store, repeat, history, true, false, false, result);
+
+    JSONObject other = new JSONObject().put("role", "user").put("content", "Какие покупки?");
+    JSONObject plain = new JSONObject().put("role", "assistant").put("content", "Простой ответ.");
+    repeatReply(store, repeat, new JSONArray().put(user).put(prior).put(other).put(prior),
+        true, true, false, result);
+    repeatReply(store, repeat, new JSONArray().put(user).put(prior).put(user).put(plain),
+        true, true, false, result);
+    JSONObject damaged = new JSONObject(prior.toString()).put("presentation", "{broken");
+    repeatReply(store, repeat, new JSONArray().put(user).put(damaged), true, true, false, result);
+
+    JSONObject systemUser = new JSONObject(user.toString()).put("draft",
+        new JSONObject().put("kind", "system_assistant").toString());
+    repeatReply(store, repeat, new JSONArray().put(systemUser).put(prior), true, true, false, result);
+    String attached = ChatImages.attach(query, List.of("fixture.jpg"));
+    JSONObject attachmentUser = new JSONObject(user.toString()).put("content", attached);
+    repeatReply(store, attached, new JSONArray().put(attachmentUser).put(prior), true, true, false, result);
+
+    String blocked = "never-send-private-history";
+    long note = store.save(0, "Личная запись", blocked, 0);
+    FolderStore folders = new FolderStore(store);
+    long folder = folders.create("Закрытая папка", false);
+    folders.move(note, folder);
+    folders.setIncognito(folder, true);
+    JSONObject privateTurn = new JSONObject().put("role", "assistant").put("content", blocked)
+        .put("sources", new JSONArray().put(new JSONObject().put("id", note)));
+    require(!store.aiAllowed(note), "The previous source became private");
+    repeatReply(store, repeat, new JSONArray().put(privateTurn).put(user).put(prior),
+        true, true, false, result);
+    require(oldMap.toString().equals(store.messages(chat).getJSONObject(1).getString("presentation")),
+        "The repeat never modifies the previous answer's saved layout");
+  }
+
+  private static Polza.Answer repeatReply(Store store, String query, JSONArray history,
+      boolean allowPresentation, boolean sameContext, boolean reuse, JSONObject result) throws Exception {
+    int[] calls = {0};
+    Polza.Answer answer = ChatRunner.agentReply(store, "test", query, history, 0, 2000, false,
+        payload -> {
+          calls[0]++;
+          JSONArray messages = payload.getJSONArray("messages");
+          String system = messages.getJSONObject(0).getString("content");
+          require(system.contains("[lead, fold]") == reuse, "Only a same-context repeat supplies block kinds");
+          require(!system.contains("111 ₽") && !system.contains("Подробности прошлого расчёта"),
+              "Repeat instructions contain no old answer text or amounts");
+          String wire = payload.toString();
+          require(!wire.contains("Закрытый заголовок") && !wire.contains("private-usage-marker")
+              && !wire.contains("never-send-private-history"),
+              "Local layout titles, metrics and newly private history never reach the provider");
+          return providerReply(result, "stop");
+        }, null, allowPresentation, sameContext);
+    require(calls[0] == 1, "A repeat still uses one provider call");
+    if (!allowPresentation) require(answer.presentation.isEmpty(), "Opted-out turns cannot be composed");
+    return answer;
   }
 
   private static void importantTaskCommand(Store store) throws Exception {
