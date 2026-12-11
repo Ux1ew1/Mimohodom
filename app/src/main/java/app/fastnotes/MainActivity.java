@@ -1912,7 +1912,8 @@ public final class MainActivity extends Activity
             () -> {
               suggestionsPopup.dismiss();
               render();
-            });
+            },
+            false);
         item.addView(actions);
         items.addView(item);
         View planRule = new View(this);
@@ -4562,30 +4563,30 @@ public final class MainActivity extends Activity
 
   /** «Разобрать план» для большой задачи: открыть чат по заметке или отказаться (больше не предлагать). */
   private void planOfferActions(
-      LinearLayout parent, JSONObject p, ManagerStore manager, Runnable after) {
+      LinearLayout parent, JSONObject p, ManagerStore manager, Runnable after, boolean compact) {
     long noteId = ManagerStore.firstSource(p);
     boolean checklist = "checklist".equals(p.optString("planMode"));
-    parent.addView(
-        button(
-            checklist ? "Собрать чек-лист" : "Разобрать",
-            true,
-            () -> {
-              if (ChatRunner.running != 0) {
-                toast("Дождитесь текущего ответа помощника");
-                return;
-              }
-              manager.state(p.optLong("id"), "accepted");
-              if (suggestionsPopup != null) suggestionsPopup.dismiss();
-              openPlanChat(noteId, checklist ? PlanChat.CHECKLIST : PlanChat.START);
-            }));
-    gap(parent, 6);
-    parent.addView(
-        quietAction(
-            "Не нужно",
-            () -> {
-              manager.state(p.optLong("id"), "dismissed");
-              after.run();
-            }));
+    Runnable start = () -> {
+      if (ChatRunner.running != 0) {
+        toast("Дождитесь текущего ответа помощника");
+        return;
+      }
+      manager.state(p.optLong("id"), "accepted");
+      if (suggestionsPopup != null) suggestionsPopup.dismiss();
+      openPlanChat(noteId, checklist ? PlanChat.CHECKLIST : PlanChat.START);
+    };
+    Runnable dismiss = () -> {
+      manager.state(p.optLong("id"), "dismissed");
+      after.run();
+    };
+    String label = checklist ? "Собрать чек-лист" : "Разобрать";
+    if (compact) {
+      parent.addView(managerActionPair(label, start, dismiss));
+    } else {
+      parent.addView(button(label, true, start));
+      gap(parent, 6);
+      parent.addView(quietAction("Не нужно", dismiss));
+    }
   }
 
   /** Открытый вопрос агента в открытой заметке: варианты кнопками, свой ответ, «Не нужно». */
@@ -4869,6 +4870,112 @@ public final class MainActivity extends Activity
     analysisLogDialog.show();
   }
 
+  private LinearLayout managerReviewPanel() {
+    LinearLayout panel = column();
+    panel.setBackground(shape(SURFACE, 14));
+    panel.setPaddingRelative(dp(12), dp(10), dp(12), dp(2));
+    analysisStatusView = text(analysisStatusText(), 13, MUTED);
+    analysisStatusView.setCompoundDrawablesRelativeWithIntrinsicBounds(
+        new Glyph("clock", GREEN, 16), null, null, null);
+    analysisStatusView.setCompoundDrawablePadding(dp(6));
+    panel.addView(analysisStatusView);
+    gap(panel, 6);
+    panel.addView(button("Проверить заметки", true, this::manualAnalysis));
+    if (prefs.getBoolean("unlimitedAi", false)) {
+      gap(panel, 5);
+      panel.addView(text("Без дневного лимита. Запросы платные", 12, MUTED));
+    }
+    TextView history = quietAction("История проверок", this::showAnalysisLog);
+    TextView limit = limitButton();
+    history.setTextSize(13);
+    limit.setTextSize(13);
+    panel.addView(noteAssistantActions(history, limit));
+    return panel;
+  }
+
+  private LinearLayout managerActionPair(String label, Runnable apply, Runnable dismiss) {
+    TextView primary = quietAction(label, apply);
+    primary.setBackground(ripple(noteAssistantFill(), 12));
+    primary.setPaddingRelative(dp(12), dp(6), dp(12), dp(6));
+    primary.setTextSize(13);
+    TextView secondary = quietAction("Не нужно", dismiss);
+    secondary.setTextColor(MUTED);
+    secondary.setTextSize(13);
+    return noteAssistantActions(primary, secondary);
+  }
+
+  private LinearLayout managerProposalRow(JSONObject p, ManagerStore manager) {
+    LinearLayout item = column();
+    item.setPaddingRelative(0, dp(8), 0, dp(6));
+    String type = p.optString("type");
+    boolean plan = "plan".equals(type), question = "clarify".equals(type);
+    boolean deck = deckProposal(type);
+    TextView label = text(proposalLabel(p), 12, GREEN);
+    label.setCompoundDrawablesRelativeWithIntrinsicBounds(
+        new Glyph(plan ? "list" : question ? "chat" : deck ? "notes" : "spark", GREEN, 16),
+        null, null, null);
+    label.setCompoundDrawablePadding(dp(6));
+    item.addView(label);
+    long firstId = ManagerStore.firstSource(p);
+    Note note = (plan || question) && firstId > 0 ? store.note(firstId) : null;
+    String title = note == null ? p.optString("title").trim() : note.title;
+    if (!title.isEmpty()) {
+      TextView name = text(title, 16, INK);
+      name.setTypeface(null, Typeface.BOLD);
+      item.addView(name);
+    }
+    String reason = p.optString("reason").trim();
+    if (!reason.isEmpty() && !reason.equals(title)) item.addView(text(reason, 13, MUTED));
+    if (question) {
+      clarifyOptions(item, p, manager, this::render);
+      return item;
+    }
+    if (plan) {
+      planOfferActions(item, p, manager, this::render, true);
+      return item;
+    }
+    boolean ready = false;
+    if (deck) {
+      try {
+        ready = manager.summaryProgress(p.optLong("id")).optBoolean("ready");
+      } catch (Exception ignored) {
+      }
+      if (!ready) item.addView(text("Подготовка выжимки — отдельный платный запрос.", 12, MUTED));
+    }
+    gap(item, 3);
+    item.addView(managerActionPair(
+        ready ? "Посмотреть выжимку" : deck ? "Подготовить выжимку" : "Посмотреть черновик",
+        () -> previewProposal(p),
+        () -> {
+          manager.state(p.optLong("id"), "dismissed");
+          render();
+        }));
+    JSONArray sources = p.optJSONArray("sources");
+    if (sources != null && sources.length() > 0) {
+      item.addView(quietAction("Исходные заметки", () -> {
+        LinearLayout list = column();
+        pad(list, 12);
+        Popup dialog = new Ask(this)
+            .setTitle("Исходные заметки")
+            .setView(scroll(list))
+            .setPositiveButton("Закрыть", null)
+            .create();
+        for (int i = 0; i < sources.length(); i++) {
+          JSONObject source = sources.optJSONObject(i);
+          long id = source == null ? 0 : source.optLong("id");
+          Note original = id == 0 ? null : store.note(id);
+          if (original != null) list.addView(quietAction(original.title, () -> {
+            dialog.dismiss();
+            openNote(id);
+          }));
+        }
+        if (list.getChildCount() == 0) secondary(list, "Исходные заметки недоступны.");
+        dialog.show();
+      }));
+    }
+    return item;
+  }
+
   private void managerPage() {
     LinearLayout header = row();
     TextView back =
@@ -4881,97 +4988,38 @@ public final class MainActivity extends Activity
     back.setCompoundDrawablesWithIntrinsicBounds(new Glyph("back", GREEN, 22), null, null, null);
     back.setContentDescription("Назад к заметкам");
     header.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
-    TextView title = text("Помощник", 26, INK);
+    header.setGravity(Gravity.CENTER_VERTICAL);
+    TextView title = text("Помощник", 29, INK);
+    if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
     title.setTypeface(Typeface.create("serif", Typeface.NORMAL));
     header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
     content.addView(header);
-    secondary(content, "Находит связи и помогает собрать заметки в колоды.");
-    gap(content, 14);
-    content.addView(button("Проверить заметки", true, this::manualAnalysis));
     gap(content, 8);
-    showAnalysisStatus();
-    LinearLayout tools = row();
-    tools.addView(
-        quietAction("История проверок", this::showAnalysisLog),
-        new LinearLayout.LayoutParams(0, -2, 1));
-    tools.addView(limitButton(), new LinearLayout.LayoutParams(0, -2, 1));
-    content.addView(tools);
-    if (prefs.getBoolean("unlimitedAi", false))
-      secondary(content, "Без дневного лимита · запросы платные");
-    gap(content, 12);
+    content.addView(managerReviewPanel());
+    gap(content, 18);
     ManagerStore manager = new ManagerStore(store);
     List<JSONObject> proposals = manager.pending();
-    TextView count = text("Предложения · " + proposals.size(), 18, INK);
-    count.setTypeface(null, Typeface.BOLD);
-    content.addView(count);
+    LinearLayout inboxHeader = row();
+    inboxHeader.setGravity(Gravity.CENTER_VERTICAL);
+    TextView heading = text("Предложения", 18, INK);
+    heading.setTypeface(null, Typeface.BOLD);
+    if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
+    inboxHeader.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
+    TextView count = text(String.valueOf(proposals.size()), 13, GREEN);
+    count.setContentDescription("Предложений: " + proposals.size());
+    count.setBackground(shape(noteAssistantFill(), 12));
+    count.setPaddingRelative(dp(10), dp(3), dp(10), dp(3));
+    inboxHeader.addView(count, new LinearLayout.LayoutParams(-2, -2));
+    content.addView(inboxHeader);
+    gap(content, 6);
     if (proposals.isEmpty()) {
-      gap(content, 8);
-      secondary(
-          content,
-          "Пока нет предложений. Проверка ищет общие темы, дубли и дела в ваших заметках.");
+      secondary(content, "Пока нет предложений. Проверка ищет общие темы, дубли и дела в ваших заметках.");
     }
     for (JSONObject p : proposals) {
-      gap(content, 12);
-      LinearLayout card = column();
-      pad(card, 16);
-      card.setBackground(shape(SURFACE, 12));
-      String type = p.optString("type");
-      TextView label = text(proposalLabel(p), 18, INK);
-      label.setTypeface(null, Typeface.BOLD);
-      card.addView(label);
-      gap(card, 6);
-      card.addView(text(proposalReason(p), 14, MUTED));
-      if (type.equals("clarify")) {
-        gap(card, 8);
-        clarifyOptions(card, p, manager, this::render);
-        content.addView(card);
-        continue;
-      }
-      if (type.equals("plan")) {
-        gap(card, 8);
-        planOfferActions(card, p, manager, this::render);
-        content.addView(card);
-        continue;
-      }
-      if (TopicSelection.deck(type))
-        secondary(
-            card,
-            "ИИ подготовит общую сводку отдельным платным запросом; исходные спрячутся в колоду под"
-                + " ней и сохранятся.");
-      if (type.equals("extend"))
-        secondary(
-            card,
-            "ИИ дополнит сводку колоды новыми записями отдельным платным запросом; записи лягут в"
-                + " колоду.");
-      gap(card, 8);
-      JSONArray sources = p.optJSONArray("sources");
-      if (sources != null)
-        for (int i = 0; i < sources.length(); i++) {
-          long id = sources.optJSONObject(i).optLong("id");
-          Note n = store.note(id);
-          if (n != null) card.addView(quietAction(n.title + "  ↗", () -> openNote(id)));
-        }
-      gap(card, 8);
-      boolean summaryReady = false;
-      try {
-        summaryReady = manager.summaryProgress(p.optLong("id")).optBoolean("ready");
-      } catch (Exception ignored) {
-      }
-      card.addView(
-          button(
-              summaryReady
-                  ? "Посмотреть выжимку"
-                  : deckProposal(type) ? "Подготовить выжимку" : "Посмотреть черновик",
-              true,
-              () -> previewProposal(p)));
-      card.addView(
-          quietAction(
-              "Не нужно",
-              () -> {
-                manager.state(p.optLong("id"), "dismissed");
-                render();
-              }));
-      content.addView(card);
+      View divider = new View(this);
+      divider.setBackgroundColor(STROKE);
+      content.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
+      content.addView(managerProposalRow(p, manager));
     }
     gap(content, 24);
     TextView journalTitle = text("Журнал помощника", 18, INK);
