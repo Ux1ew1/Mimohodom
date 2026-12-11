@@ -10,10 +10,13 @@ import org.json.JSONArray;
 public final class SmokeInstrumentation extends Instrumentation {
   private boolean importOnly, commandOnly, globalSortOnly, updateOnly, cloudUpdateOnly, urgentOnly;
   private boolean memoryOnly, assistantSyncOnly, systemAssistantOnly, systemAssistantPanelOnly;
+  private boolean chatLayoutOnly, captureChatLayout;
 
   @Override
   public void onCreate(Bundle args) {
     super.onCreate(args);
+    chatLayoutOnly = "true".equals(args.getString("chatLayoutOnly"));
+    captureChatLayout = "true".equals(args.getString("captureChatLayout"));
     importOnly = "true".equals(args.getString("importOnly"));
     commandOnly = "true".equals(args.getString("commandOnly"));
     globalSortOnly = "true".equals(args.getString("globalSortOnly"));
@@ -31,9 +34,13 @@ public final class SmokeInstrumentation extends Instrumentation {
   public void onStart() {
     Bundle result = new Bundle();
     if (importOnly || commandOnly || globalSortOnly || updateOnly || cloudUpdateOnly || urgentOnly
-        || memoryOnly || assistantSyncOnly || systemAssistantOnly || systemAssistantPanelOnly) {
+        || memoryOnly || assistantSyncOnly || systemAssistantOnly || systemAssistantPanelOnly
+        || chatLayoutOnly) {
       try {
-        if (systemAssistantPanelOnly) {
+        if (chatLayoutOnly) {
+          ChatLayoutTest.run(this, captureChatLayout);
+          result.putString("stream", "PASS: model selector, message bubbles and chat composer\n");
+        } else if (systemAssistantPanelOnly) {
           SystemAssistantPanelTest.run(this);
           result.putString("stream", "PASS: two answers inside the system assistant panel\n");
         } else if (systemAssistantOnly) {

@@ -8,6 +8,7 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 
 mod updates;
@@ -20,6 +21,16 @@ async fn rpc(app: tauri::State<'_, Arc<App>>, cmd: String, args: serde_json::Val
     tauri::async_runtime::spawn_blocking(move || api::dispatch(&core, &cmd, args).map_err(|e| e.to_string()))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn import_gguf(app: AppHandle, core: tauri::State<'_, Arc<App>>) -> Result<Option<String>, String> {
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(file) = app.dialog().file().add_filter("GGUF", &["gguf"]).blocking_pick_file() else { return Ok(None); };
+        let path = file.into_path().map_err(|error| error.to_string())?;
+        mimo_core::ai::local::import(&core,&path).map(Some).map_err(|error| error.to_string())
+    }).await.map_err(|error| error.to_string())?
 }
 
 /// Запускается ли приложение при входе в систему.
@@ -118,6 +129,8 @@ fn main() {
                 None => app.path().app_data_dir()?,
             };
             let core = App::open(&dir)?;
+            let runner = app.path().resource_dir()?.join(if cfg!(windows) { "mimo-gguf.exe" } else { "mimo-gguf" });
+            if runner.is_file() { *core.local.runner.lock().unwrap() = Some(runner); }
             api::start_background(&core);
             app.manage(core.clone());
             build_tray(app)?;
@@ -152,7 +165,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            rpc, autostart_get, autostart_set, updates::check_update, updates::download_update,
+            rpc, import_gguf, autostart_get, autostart_set, updates::check_update, updates::download_update,
             updates::install_update, system_actions::take_system_action, system_actions::clipboard_note
         ])
         .run(tauri::generate_context!())

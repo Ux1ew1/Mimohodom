@@ -2,6 +2,53 @@ use crate::store::Store;
 use anyhow::{anyhow, ensure, Result};
 use serde_json::{json, Value};
 
+pub(crate) fn open_deadlines(raw: Option<&str>) -> (bool, Vec<i64>) {
+    let parsed = raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok()).unwrap_or_default();
+    let mut open = false;
+    let mut dates = Vec::new();
+    visit_nodes(&parsed["nodes"], &mut |node| {
+        if node["d"] == true { return; }
+        let checkable = matches!(node["k"].as_str(), Some("step" | "item"));
+        open |= checkable;
+        if let Some(at) = node["at"].as_i64().filter(|at| *at > 0) {
+            if checkable || node["k"] == "time" { dates.push(at); }
+        }
+    });
+    (open, dates)
+}
+
+fn visit_nodes(nodes: &Value, visitor: &mut impl FnMut(&Value)) {
+    for node in nodes.as_array().into_iter().flatten() {
+        visitor(node);
+        visit_nodes(&node["c"], visitor);
+    }
+}
+
+pub(crate) fn complete_all(st: &Store, note: &crate::store::Note) -> Result<()> {
+    fn mark(nodes: &mut Value) -> bool {
+        let mut changed = false;
+        for node in nodes.as_array_mut().into_iter().flatten() {
+            if matches!(node["k"].as_str(), Some("step" | "item")) && node["d"] != true {
+                node["d"] = json!(true);
+                changed = true;
+            }
+            if let Some(children) = node.get_mut("c") { changed |= mark(children); }
+        }
+        changed
+    }
+    let (raw, _) = st.note_details(note.id)?;
+    let mut plan: Value = serde_json::from_str(raw.as_deref().filter(|s| !s.is_empty()).unwrap_or("{}"))?;
+    if mark(&mut plan["nodes"]) || (note.important && !note.important_done) {
+        let (ts, seq) = st.stamp()?;
+        st.conn.execute("UPDATE notes SET plan=coalesce(?2,plan),
+            important_done=CASE WHEN important=1 THEN 1 ELSE important_done END,
+            sync_ts=?3,sync_seq=?4,sync_from='' WHERE id=?1",
+            rusqlite::params![note.id,raw.map(|_| plan.to_string()),ts,seq])?;
+        if note.important { crate::reminders::on_completion_changed(st,note.id)?; }
+    }
+    Ok(())
+}
+
 pub(crate) fn completed(raw: Option<&str>) -> bool {
     let Some(plan) = raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok()) else {
         return false;

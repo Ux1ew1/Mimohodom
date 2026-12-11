@@ -120,7 +120,8 @@ fn review_work(app: &Arc<App>, manual: bool, cfg: &chat::Settings) -> Result<()>
     }
     log(app, &format!("Проверяем {} из {} заметок: названия, напоминания, связи и объединения…", batch.len(), total));
     let now = now_ms();
-    let payload = review::review_payload(&batch, &cfg.model, now);
+    let context = app.store.lock().unwrap().review_context(&batch, now)?;
+    let payload = review::payload_with_context(&batch, &cfg.model, now, &context);
     let response = polza::complete(&app.ai_base(), &cfg.key, &payload, 120)?;
     let (model_proposals, results) = review::review_parse(&response, &batch, now_ms())?;
     let proposals = review::proposals(&batch, model_proposals)?;
@@ -372,6 +373,25 @@ pub fn checkin_next(app: &App, now: i64) -> i64 {
 /// Раз в минуту: фоновая проверка (раз в шесть часов) и вопрос по расписанию.
 pub fn tick(app: &Arc<App>) {
     let now = now_ms();
+    let run_local = (|| -> Result<()> {
+        let st = app.store.lock().unwrap();
+        let date = Local::now();
+        let day = date.format("%Y-%m-%d").to_string();
+        if st.setting("attention.sweepDay").as_deref() != Some(&day) && st.attention_enabled() {
+            st.attention_sweep(now)?;
+            st.set_setting("attention.sweepDay",&day)?;
+        }
+        let minutes = st.setting("checkin.minutes").and_then(|s| s.parse().ok()).unwrap_or(checkin::DEFAULT_MINUTES);
+        let current = date.format("%H").to_string().parse::<i64>().unwrap_or(0)*60
+            + date.format("%M").to_string().parse::<i64>().unwrap_or(0);
+        if st.setting("checkin.on").as_deref() == Some("1") && current >= minutes
+            && st.setting("progress.lastDay").as_deref() != Some(&day) {
+            super::progress::start(&st,now,2)?;
+            st.set_setting("progress.lastDay",&day)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = run_local { eprintln!("Локальные задачи помощника: {error}"); }
     if ready(app).is_none() {
         return;
     }

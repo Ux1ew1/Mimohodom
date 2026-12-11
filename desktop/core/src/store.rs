@@ -162,6 +162,7 @@ pub struct Chat {
     pub by_note: bool,
     pub by_agent: bool,
     pub question: Option<String>,
+    pub progress: Option<Message>,
 }
 
 
@@ -470,6 +471,15 @@ impl Store {
             tx.execute_batch("PRAGMA user_version=10;")?;
             tx.commit()?;
         }
+        if version < 11 {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute_batch("ALTER TABLE notes ADD COLUMN attention INTEGER NOT NULL DEFAULT -1;
+                ALTER TABLE notes ADD COLUMN attention_at INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE notes ADD COLUMN attention_down INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE notes ADD COLUMN task_kind TEXT NOT NULL DEFAULT '';
+                PRAGMA user_version=11;")?;
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -757,7 +767,24 @@ impl Store {
             params![row_id, plan, times],
         )?;
         self.fts_put(row_id, &title, &body, &search)?;
+        if self.attention_enabled() && id.is_none() {
+            self.conn.execute("UPDATE notes SET attention=?2 WHERE id=?1",
+                params![row_id,5 + i64::from(reminder > 0)])?;
+        }
         self.note(row_id)?.ok_or_else(|| anyhow!("заметка не найдена после сохранения"))
+    }
+
+    pub(crate) fn rename_note_title(&self, note: &Note, title: &str) -> Result<()> {
+        let now = now_ms().max(note.updated + 1);
+        let meta = policy::metadata_base(title, &note.body, note.created, now);
+        let search = policy::search_text(&meta);
+        let (ts, seq) = self.stamp()?;
+        self.conn.execute("UPDATE notes SET title=?2,title_auto=0,updated=?3,metadata=?4,search_text=?5,
+            suggestion=0,suggestion_times=NULL,suggestion_reason='',ai_failed=0,sync_ts=?6,sync_seq=?7,sync_from='' WHERE id=?1",
+            params![note.id,title,now,meta.to_string(),search,ts,seq])?;
+        self.fts_put(note.id,title,&note.body,&search)?;
+        self.attention_change(note.id,1,true,now)?;
+        Ok(())
     }
 
     pub fn trashed_notes(&self) -> Result<Vec<(i64, String, i64, i64)>> {
@@ -1010,8 +1037,18 @@ impl Store {
         let rows = st.query_map([], |r| Ok(Chat {
             id: r.get(0)?, title: r.get(1)?, created: r.get(2)?, last: r.get(3)?,
             by_note: r.get(4)?, by_agent: r.get(5)?, question: r.get(6)?,
+            progress: None,
         }))?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let mut chats = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        for chat in chats.iter_mut().filter(|chat| chat.by_agent) {
+            let last = self.conn.query_row("SELECT id,chat,role,body,sources,draft,created FROM messages
+                WHERE chat=?1 ORDER BY created DESC,id DESC LIMIT 1", [chat.id], read_message).optional()?;
+            if let Some(message) = last.filter(|m| m.draft["kind"] == "desktop_progress") {
+                let sources = message.sources.as_array().map(Vec::as_slice).unwrap_or_default();
+                if self.ai_sources_allowed(sources)? { chat.progress = Some(message); }
+            }
+        }
+        Ok(chats)
     }
 
     pub fn search_chats(&self, query: &str) -> Result<Vec<Chat>> {
@@ -1526,6 +1563,8 @@ mod tests {
                  ALTER TABLE messages DROP COLUMN sync_seq; ALTER TABLE messages DROP COLUMN sync_from;
                  ALTER TABLE notes DROP COLUMN suggestion_times; ALTER TABLE notes DROP COLUMN plan; ALTER TABLE notes DROP COLUMN reminder_times;
                  ALTER TABLE notes DROP COLUMN important; ALTER TABLE notes DROP COLUMN important_done; ALTER TABLE notes DROP COLUMN urgent_lead;
+                 ALTER TABLE notes DROP COLUMN attention; ALTER TABLE notes DROP COLUMN attention_at;
+                 ALTER TABLE notes DROP COLUMN attention_down; ALTER TABLE notes DROP COLUMN task_kind;
                  PRAGMA user_version=3;
                  INSERT INTO chats(title,created) VALUES('Старый',1000),('Второй',2000);
                  INSERT INTO messages(chat,role,body,created) VALUES(1,'user','a',1100),(1,'assistant','b',1200),(2,'user','c',2100);",
@@ -1547,7 +1586,7 @@ mod tests {
         assert!(seqs.iter().all(|q| *q > seq_before));
         assert_eq!(s.current_seq().unwrap(), *seqs.iter().max().unwrap());
         let version: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
         // новая строка после миграции нумеруется триггером
         let c = s.new_chat("Новый").unwrap();
         let (uid, seq): (String, i64) = s.conn.query_row("SELECT uid,sync_seq FROM chats WHERE id=?1", params![c], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();

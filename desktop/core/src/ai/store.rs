@@ -99,7 +99,8 @@ impl Store {
     }
 
     pub fn dismiss_suggestion(&self, id: i64) -> Result<()> {
-        self.conn.execute("UPDATE notes SET suggestion=0,suggestion_times=NULL,suggestion_reason='' WHERE id=?1", params![id])?;
+        let changed = self.conn.execute("UPDATE notes SET suggestion=0,suggestion_times=NULL,suggestion_reason='' WHERE id=?1 AND suggestion<>0", params![id])?;
+        if changed == 1 { self.attention_change(id,-1,true,now_ms())?; }
         Ok(())
     }
 
@@ -110,7 +111,7 @@ impl Store {
         let n = self.note(id)?.ok_or_else(|| anyhow!("Заметка уже удалена"))?;
         let dates = self.suggestion_dates(id,now_ms())?;
         if dates.is_empty() || n.reminder != 0 {
-            self.dismiss_suggestion(id)?;
+            self.conn.execute("UPDATE notes SET suggestion=0,suggestion_times=NULL,suggestion_reason='' WHERE id=?1", [id])?;
             return Err(anyhow!("Время предложения уже прошло"));
         }
         let ai = policy::metadata_read(&n.metadata).get("ai").cloned().unwrap_or(Value::Null);
@@ -118,6 +119,7 @@ impl Store {
         let saved = self.write_note(&SaveInput { id: Some(id), title: n.title.clone(), body: n.body.clone(), reminder: dates[0], repeat: if dates.len()>1 {5} else {0}, lead: -1, ..Default::default() },None,Some(&json!(dates).to_string()))?;
         self.apply_metadata(saved.id, saved.updated, &ai)?;
         self.conn.execute("UPDATE notes SET ai_checked=updated WHERE id=?1", params![id])?;
+        self.attention_change(id,2,false,now_ms())?;
         tx.commit()?;
         Ok(())
     }
@@ -125,26 +127,90 @@ impl Store {
     // ---------- проверка заметок ----------
 
     pub fn review_batch(&self, manual: bool) -> Result<Vec<Note>> {
+        let now = now_ms();
+        let answers = self.recent_answers(now)?;
         let mut st = self.conn.prepare(
-            "SELECT n.id,r.revision FROM notes n LEFT JOIN manager_review r ON r.note=n.id
+            "SELECT n.id,r.revision,coalesce(r.attempted,0),coalesce(r.failed,0) FROM notes n LEFT JOIN manager_review r ON r.note=n.id
              WHERE coalesce(n.trashed,0)=0 AND n.id NOT IN (SELECT top FROM note_groups) AND n.id NOT IN (SELECT note FROM note_members)
              AND n.folder NOT IN (SELECT id FROM folders WHERE incognito=1)
-             ORDER BY CASE WHEN r.note IS NULL THEN 0 ELSE 1 END, COALESCE(r.attempted,0), n.id",
+             AND (NOT ?1 OR n.attention<>0)
+             ORDER BY CASE WHEN r.note IS NULL OR n.updated>r.attempted THEN 0 ELSE 1 END, COALESCE(r.attempted,0), n.id",
         )?;
-        let rows: Vec<(i64, Option<String>)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let rows = st.query_map([self.attention_enabled()], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,Option<String>>(1)?,
+            r.get::<_,i64>(2)?,r.get::<_,bool>(3)?)))?;
         let mut seeds = Vec::new();
-        for (id, revision) in rows {
+        for row in rows {
+            let (id, revision, attempted, failed) = row?;
             let Some(n) = self.note(id)? else { continue };
-            let fresh = match &revision {
-                None => true,
-                Some(rev) => *rev != review::fingerprint(&n),
-            };
-            // Без ручного запуска берутся только новые и изменённые; неудачные ждут ручного повтора.
-            if manual || fresh {
+            let answered = answers.get(&id).is_some_and(|(when, _)| *when > attempted);
+            let changed = answered || revision.is_none_or(|r| r != review::fingerprint(&n));
+            let failed = !changed && failed;
+            if failed && !manual { continue; }
+            if answered || ((changed || failed) && n.updated >= now-review::FRESH)
+                || self.review_has_deadline(&n, if changed || failed { 0 } else { attempted }, now)? {
                 seeds.push(n);
             }
         }
         Ok(review::select(&seeds))
+    }
+
+    fn review_has_deadline(&self, note: &Note, attempted: i64, now: i64) -> Result<bool> {
+        if note.important_done { return Ok(false); }
+        let (plan, series) = self.note_details(note.id)?;
+        let (open, plan_dates) = crate::plans::open_deadlines(plan.as_deref());
+        let dates: Vec<i64> = series.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
+        let soon = |at| review::upcoming(at, attempted, now);
+        Ok(((note.repeat == 0 || attempted == 0)
+            && (soon(note.reminder) || dates.into_iter().any(soon))) || (open && plan_dates.into_iter().any(soon)))
+    }
+
+    fn recent_answers(&self, now: i64) -> Result<HashMap<i64, (i64, String)>> {
+        let mut result = HashMap::new();
+        let mut add = |id, at, text: &str| {
+            if at >= now - review::FRESH && !text.is_empty()
+                && result.get(&id).is_none_or(|(last, _)| at > *last) {
+                result.insert(id, (at, text.to_owned()));
+            }
+        };
+        let mut query = self.conn.prepare("SELECT data FROM manager_proposals WHERE state='accepted'")?;
+        for row in query.query_map([], |r| r.get::<_,String>(0))? {
+            if let Ok(data) = serde_json::from_str::<Value>(&row?) {
+                if let (Some(id), Some(at), Some(answer)) = (data["sources"][0]["id"].as_i64(),
+                    data["_answeredAt"].as_i64(),data["_answer"].as_str()) { add(id,at,answer); }
+            }
+        }
+        for card in crate::sync::assistant::cards(self)? {
+            if card["type"] != "clarify_answered" { continue; }
+            if let (Some(id),Some(at),Some(answer)) = (card["sources"][0]["id"].as_i64(),
+                card["answeredAt"].as_i64(),card["answer"].as_str()) { add(id,at,answer); }
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn review_context(&self, notes: &[Note], now: i64) -> Result<HashMap<i64, Value>> {
+        let answers = self.recent_answers(now)?;
+        notes.iter().map(|note| {
+            let (plan, _) = self.note_details(note.id)?;
+            let (open, dates) = crate::plans::open_deadlines(plan.as_deref());
+            Ok((note.id,json!({"plan_open":open,"plan_completed":crate::plans::completed(plan.as_deref()),
+                "task_done":note.important_done,"reminder_at":note.reminder,"plan_dates":dates,
+                "answer":answers.get(&note.id).map(|(_,text)| text)})))
+        }).collect()
+    }
+
+    pub(crate) fn answer_review_question(&self, id: i64, answer: &str) -> Result<()> {
+        let answer = answer.trim();
+        anyhow::ensure!(!answer.is_empty() && answer.encode_utf16().count() <= 300, "Введите ответ до 300 символов");
+        let (mut data, state) = self.proposal(id)?;
+        anyhow::ensure!(state == "pending" && data["type"] == "question" && self.sources_current(&data), "Вопрос изменился");
+        let now = now_ms();
+        let tx = self.conn.unchecked_transaction()?;
+        data["_answer"] = json!(answer);
+        data["_answeredAt"] = json!(now);
+        self.conn.execute("UPDATE manager_proposals SET state='accepted',data=?2 WHERE id=?1", params![id,data.to_string()])?;
+        if let Some(note) = data["sources"][0]["id"].as_i64() { self.attention_change(note,1,false,now)?; }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn failed_count(&self) -> Result<i64> {
@@ -155,6 +221,7 @@ impl Store {
         )?;
         let rows: Vec<(i64, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         for (id, rev) in rows {
+            if !self.ai_allowed(id)? || !self.attention_allowed(id)? { continue; }
             if let Some(n) = self.note(id)? {
                 if review::fingerprint(&n) == rev {
                     count += 1;
@@ -224,6 +291,7 @@ impl Store {
             )?
         };
         if changed == 1 {
+            self.attention_classify(n.id, &r.kind)?;
             if suggestion>0 { self.conn.execute("UPDATE notes SET suggestion_times=?1 WHERE id=?2", params![json!(r.times).to_string(),n.id])?; }
             self.fts_put(n.id, &title, &n.body, &search)?;
         }
@@ -382,6 +450,9 @@ impl Store {
             )?;
         }
         self.conn.execute("UPDATE manager_proposals SET state='accepted',result=?2 WHERE id=?1", params![id, note.id])?;
+        for source in p["sources"].as_array().into_iter().flatten().filter_map(|s| s["id"].as_i64()) {
+            self.attention_change(source,2,false,now_ms())?;
+        }
         tx.commit()?;
         Ok(note)
     }
@@ -601,7 +672,7 @@ mod tests {
         let n = add(&st, "", "в субботу в 10:00 сдать анализы в клинике");
         assert!(n.title_auto);
         let future = now_ms() + 3 * 86_400_000;
-        let r = AnalysisResult { title: "Сдать анализы".into(), reason: "в субботу в 10:00".into(), reminder: future, times: vec![future], metadata: json!({"topics": ["здоровье"]}) };
+        let r = AnalysisResult { title: "Сдать анализы".into(), reason: "в субботу в 10:00".into(), reminder: future, times: vec![future], metadata: json!({"topics": ["здоровье"]}), ..Default::default() };
         let before = st.current_seq().unwrap();
         assert!(st.apply_analysis(&n, &r).unwrap());
         let after = st.note(n.id).unwrap().unwrap();

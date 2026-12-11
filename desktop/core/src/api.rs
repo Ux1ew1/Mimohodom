@@ -197,6 +197,9 @@ pub fn dispatch(app: &Arc<App>, cmd: &str, args: Value) -> Result<Value> {
             if st.is_trashed(i(&args, "id"))? { return Ok(Value::Null); }
             match st.note(i(&args, "id"))? {
                 Some(n) => {
+                    if args["opened"] == true && st.ai_allowed(n.id)? {
+                        st.attention_change(n.id,1,true,now_ms())?;
+                    }
                     let stacks = st.stacks()?;
                     let mut note = note_json(&st, &n, stacks.get(&n.id), 0)?;
                     if stacks.get(&n.id).is_none() {
@@ -209,6 +212,7 @@ pub fn dispatch(app: &Arc<App>, cmd: &str, args: Value) -> Result<Value> {
                     let ai_allowed = st.ai_allowed(n.id)?;
                     let dates = if ai_allowed { st.suggestion_dates(n.id,now_ms())? } else { vec![] };
                     note["aiAllowed"] = json!(ai_allowed);
+                    note["attention"] = json!(if ai_allowed && st.attention_enabled() { st.attention_score(n.id)? } else { -1 });
                     if n.reminder == 0 { note["suggestion"] = json!(dates.first().copied().unwrap_or(0)); }
                     note["suggestionDates"] = json!(dates);
                     note["plan"] = json!(plan);
@@ -508,8 +512,13 @@ pub fn dispatch(app: &Arc<App>, cmd: &str, args: Value) -> Result<Value> {
                     state.partial.clear();
                 }
             }
+            let local = {
+                let st = app.store.lock().unwrap();
+                crate::ai::local::info(app,&st)
+            };
             Ok(json!({
-                "hasKey": !cfg.key.is_empty(),
+                "hasKey": !app.keys.read().is_empty(),
+                "local": local,
                 "model": cfg.model,
                 "imageModel": cfg.image_model,
                 "defaultImageModel": chat::DEFAULT_IMAGE_MODEL,
@@ -520,6 +529,17 @@ pub fn dispatch(app: &Arc<App>, cmd: &str, args: Value) -> Result<Value> {
                 "stream": cfg.stream,
                 "state": state,
             }))
+        }
+        "ai_local_mode" => {
+            let mode = s(&args,"mode");
+            anyhow::ensure!(mode=="local" || mode=="cloud", "Неизвестный режим ИИ");
+            anyhow::ensure!(app.chat.lock().unwrap().running == 0, "Дождитесь окончания запроса");
+            app.store.lock().unwrap().set_setting("ai.mode",&mode)?;
+            Ok(json!(true))
+        }
+        "chat_cancel_local" => {
+            crate::ai::local::cancel(app,i(&args,"chat"))?;
+            Ok(json!(true))
         }
         "ai_key_set" => {
             app.keys.write(&s(&args, "key"))?;
@@ -563,7 +583,7 @@ pub fn dispatch(app: &Arc<App>, cmd: &str, args: Value) -> Result<Value> {
             if !st.ai_allowed(id)? { return Err(anyhow!("Заметка недоступна для обсуждения с ИИ")); }
             let n = st.note(id)?.ok_or_else(|| anyhow!("Заметка удалена"))?;
             let tx = st.conn.unchecked_transaction()?;
-            let existing: Option<i64> = tx.query_row("SELECT min(id) FROM chats WHERE linked_note_uid=?1", [&n.uid], |r| r.get(0))?;
+            let existing: Option<i64> = tx.query_row("SELECT min(id) FROM chats WHERE linked_note_uid=?1 AND kind<>1", [&n.uid], |r| r.get(0))?;
             let chat = match existing {
                 Some(chat) => chat,
                 None => {
@@ -614,6 +634,9 @@ pub fn dispatch(app: &Arc<App>, cmd: &str, args: Value) -> Result<Value> {
                 .and_then(|v| v.as_array())
                 .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
                 .unwrap_or_default();
+            if images.is_empty() && crate::ai::progress::answer(&app.store.lock().unwrap(),chat_id,None,&text,now_ms())? {
+                return Ok(json!(true));
+            }
             // Первое сообщение даёт чату название, как на телефоне (только если отправка началась).
             let first = app.store.lock().unwrap().messages(chat_id)?.is_empty() && !text.trim().is_empty();
             let title = policy::auto_title("", &text);
@@ -626,6 +649,17 @@ pub fn dispatch(app: &Arc<App>, cmd: &str, args: Value) -> Result<Value> {
         "command_select" => {
             let selected: Vec<i64> = serde_json::from_value(args["selected"].clone())?;
             crate::commands::select(&app.store.lock().unwrap(), i(&args,"message"), &selected)?;
+            Ok(json!(true))
+        }
+        "progress_now" => Ok(json!(crate::ai::progress::start(&app.store.lock().unwrap(),now_ms(),2)?)),
+        "progress_answer" => Ok(json!(crate::ai::progress::answer(&app.store.lock().unwrap(),i(&args,"chat"),
+            Some(i(&args,"message")),&s(&args,"answer"),now_ms())?)),
+        "progress_action" => {
+            crate::ai::progress::action(&app.store.lock().unwrap(),i(&args,"message"),&s(&args,"action"),&s(&args,"title"))?;
+            Ok(json!(true))
+        }
+        "proposal_answer" => {
+            app.store.lock().unwrap().answer_review_question(i(&args,"id"),&s(&args,"answer"))?;
             Ok(json!(true))
         }
         "command_apply" => {
@@ -843,6 +877,7 @@ fn save_editor_draft(st: &Store, copy: bool) -> Result<Value> {
 
 fn write_editor_note(st: &Store, input: &SaveInput, plan: Option<&str>, times: Option<&str>, args: &Value) -> Result<Note> {
     let note = st.write_note(input, plan, times)?;
+    if input.id.is_some() && st.ai_allowed(note.id)? { st.attention_change(note.id,1,true,now_ms())?; }
     let (important, done, lead) = (args["important"].as_bool(), args["importantDone"].as_bool(), args["urgentLead"].as_i64());
     if important.is_some() || done.is_some() || lead.is_some() {
         st.write_importance(note.id, important, done, lead)?;
@@ -952,6 +987,7 @@ fn assist_state(app: &Arc<App>) -> Result<Value> {
         "ready": !cfg.key.is_empty() && !cfg.model.is_empty(),
         "running": run,
         "background": st.setting("assistant.background").as_deref() == Some("1"),
+        "attention": st.attention_enabled(),
         "unlimited": st.setting("ai.unlimited").as_deref() == Some("1"),
         "used": st.budget_used(&day),
         "limit": review::DAILY_LIMIT,

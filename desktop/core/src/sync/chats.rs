@@ -442,7 +442,7 @@ fn apply_stack(store: &Store, peer: &str, r: &Record) -> Result<bool> {
 
 fn local_command(raw: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(raw).ok().is_some_and(|v|
-        matches!(v["kind"].as_str(),Some("desktop_command" | "desktop_undo")))
+        matches!(v["kind"].as_str(),Some("desktop_command" | "desktop_undo" | "desktop_progress")))
 }
 
 #[cfg(test)]

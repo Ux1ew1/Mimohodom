@@ -35,6 +35,7 @@ pub struct App {
     /// Ключ Polza.AI: системное хранилище или память (тесты, отладочный сервер).
     pub keys: Box<dyn KeyStore>,
     pub chat: Mutex<ChatState>,
+    pub local: crate::ai::local::Runtime,
     /// Состояние фонового помощника: проверка, выжимка, вопрос.
     pub assist: Mutex<AssistState>,
     /// Состояние сводок видео YouTube: идёт ли запрос и результат, который ещё не забрал интерфейс.
@@ -58,6 +59,7 @@ impl App {
             sync: SyncRuntime::default(),
             keys,
             chat: Mutex::new(ChatState::default()),
+            local: crate::ai::local::Runtime::new(),
             assist: Mutex::new(AssistState::default()),
             video: Mutex::new(VideoState::default()),
             ai_base: Mutex::new(crate::ai::polza::DEFAULT_BASE.to_string()),

@@ -16,6 +16,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 pub const DAILY_LIMIT: i64 = 4;
 /// За один запрос проверяется до стольких связанных заметок.
 pub const BATCH: usize = 8;
+pub(crate) const FRESH: i64 = 14 * super::progress::DAY;
+pub(crate) const NEAR: i64 = 2 * super::progress::DAY;
+
+pub(crate) fn upcoming(at: i64, attempted: i64, now: i64) -> bool {
+    at >= now && at - now <= NEAR && attempted < at - NEAR
+}
 
 pub fn allowed(count: i64, unlimited: bool) -> bool {
     unlimited || count < DAILY_LIMIT
@@ -72,6 +78,7 @@ pub struct AnalysisResult {
     pub reason: String,
     pub reminder: i64,
     pub metadata: Value,
+    pub kind: String,
 }
 
 fn analysis_instruction(now: i64) -> String {
@@ -87,7 +94,9 @@ ISO 8601 с числовым UTC-смещением только если в т�
 добавь metadata: {{search_title: краткое поисковое название, summary: описание до 400 символов, aliases: \
 до 8 синонимов для поиска, topics: темы, people: имена из текста, places: места, dates: явно указанные \
 даты}}. Каждая строка массива до 80 символов. Не выдумывай имена, места и даты. Метаданные нужны только \
-для поиска, не меняют текст заметки.",
+для поиска, не меняют текст заметки. Для каждой заметки укажи kind: info (сведения), simple (дело), \
+event (событие), complex (большое дело). Учитывай ответ пользователя и состояние плана. \
+Не предлагай повторно выполнить готовый план или завершённую задачу.",
         iso(now),
         zone_name()
     )
@@ -105,6 +114,9 @@ pub fn analysis_parse(text: &str, notes: &[Note], now: i64) -> anyhow::Result<Ha
             continue;
         }
         let mut r = AnalysisResult { metadata: text::metadata_ai(row.get("metadata")), ..Default::default() };
+        if let Some(kind @ ("info" | "simple" | "event" | "complex")) = row["kind"].as_str() {
+            r.kind = kind.to_owned();
+        }
         let title = row.get("title").and_then(|t| t.as_str()).unwrap_or("").trim().to_string();
         if n.title_auto && !title.is_empty() && title.chars().count() <= 80 && !title.contains('\n') {
             r.title = title;
@@ -168,6 +180,10 @@ fn combined_addition() -> &'static str {
 
 /// Запрос на проверку пачки заметок (порт `ReviewAnalysis.payload`): оба раздела в одном ответе.
 pub fn review_payload(notes: &[Note], model: &str, now: i64) -> Value {
+    payload_with_context(notes, model, now, &HashMap::new())
+}
+
+pub(crate) fn payload_with_context(notes: &[Note], model: &str, now: i64, context: &HashMap<i64, Value>) -> Value {
     let mut data = Vec::new();
     let mut remaining = MANAGER_CHARS;
     for n in notes {
@@ -179,7 +195,7 @@ pub fn review_payload(notes: &[Note], model: &str, now: i64) -> Value {
         }
         let shown: String = body[..take].iter().collect();
         remaining -= utf16(&shown).min(remaining);
-        data.push(json!({
+        let mut row = json!({
             "id": n.id,
             "title": n.title,
             "text": shown,
@@ -188,7 +204,9 @@ pub fn review_payload(notes: &[Note], model: &str, now: i64) -> Value {
             "has_reminder": n.reminder > 0,
             "created": iso(n.created),
             "updated": iso(n.updated),
-        }));
+        });
+        if let Some(details) = context.get(&n.id) { row["context"] = details.clone(); }
+        data.push(row);
     }
     let instruction = format!("{}\n{}\n{}", manager_instruction(), analysis_instruction(now), combined_addition());
     json!({

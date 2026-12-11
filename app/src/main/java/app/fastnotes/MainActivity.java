@@ -5789,8 +5789,9 @@ public final class MainActivity extends Activity
     TextView menu = button("⋮", false, () -> {});
     menu.setTextSize(20);
     menu.setPadding(0, 0, 0, 0);
-    menu.setMinHeight(dp(36));
-    menu.setMinWidth(dp(40));
+    menu.setMinHeight(dp(48));
+    menu.setMinWidth(dp(48));
+    menu.setBackground(ripple(android.graphics.Color.TRANSPARENT, 14));
     menu.setContentDescription("Меню чата");
     menu.setOnClickListener(v -> showChatMenu(menu, id));
     return menu;
@@ -5850,6 +5851,21 @@ public final class MainActivity extends Activity
                 return true;
               });
           popup.show();
+  }
+
+  private void chatBodyMenu(TextView body, View.OnClickListener menu) {
+    boolean[] linkTouch = {false};
+    body.setOnTouchListener((view, event) -> {
+      if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+        int offset = body.getOffsetForPosition(event.getX(), event.getY());
+        linkTouch[0] = offset >= 0 && body.getText() instanceof Spanned spans
+            && spans.getSpans(offset, offset, ClickableSpan.class).length > 0;
+      }
+      return false;
+    });
+    body.setOnClickListener(v -> {
+      if (!linkTouch[0]) menu.onClick(v);
+    });
   }
 
   private List<ChatBlocks.Block> experimentalChatBlocks(boolean eligible, String shown, JSONObject map) {
@@ -5912,6 +5928,118 @@ public final class MainActivity extends Activity
     }
   }
 
+  private void appendChatBlocks(LinearLayout parent, List<ChatBlocks.Block> blocks,
+      Map<Long, JSONObject> sources, View.OnClickListener menu) {
+    for (int i = 1; i < blocks.size(); i++) {
+      ChatBlocks.Block block = blocks.get(i);
+      TextView body = text("", 14, INK);
+      body.setText(styledAnswer(block.text(), sources));
+      body.setMovementMethod(LinkMovementMethod.getInstance());
+      body.setLineSpacing(dp(2), 1);
+      chatBodyMenu(body, menu);
+      gap(parent, 6);
+      switch (block.kind()) {
+        case "fold" -> appendChatDisclosure(parent, block.title(), body);
+        case "aside" -> {
+          LinearLayout aside = column();
+          aside.setPadding(dp(9), dp(6), dp(9), dp(6));
+          aside.setBackground(shape(LIME, 10));
+          TextView heading = text(block.title(), 13, GREEN);
+          heading.setTypeface(null, Typeface.BOLD);
+          aside.addView(heading);
+          aside.addView(body);
+          parent.addView(aside, new LinearLayout.LayoutParams(-1, -2));
+        }
+        default -> parent.addView(body);
+      }
+    }
+  }
+
+  private void appendChatDisclosure(LinearLayout parent, String label, View content) {
+    TextView toggle = compactButton(label, false, () -> {});
+    toggle.setMinHeight(dp(48));
+    toggle.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+    toggle.setCompoundDrawablePadding(dp(8));
+    toggle.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+      @Override public void onInitializeAccessibilityNodeInfo(View host,
+          android.view.accessibility.AccessibilityNodeInfo info) {
+        super.onInitializeAccessibilityNodeInfo(host, info);
+        info.setClassName(Button.class.getName());
+      }
+    });
+    setChatDisclosure(toggle, content, label, false);
+    toggle.setOnClickListener(v -> setChatDisclosure(toggle, content, label, !toggle.isSelected()));
+    parent.addView(toggle, new LinearLayout.LayoutParams(-1, -2));
+    parent.addView(content, new LinearLayout.LayoutParams(-1, -2));
+  }
+
+  private void setChatDisclosure(TextView toggle, View content, String label, boolean expanded) {
+    content.setVisibility(expanded ? View.VISIBLE : View.GONE);
+    toggle.setSelected(expanded);
+    toggle.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null,
+        new Glyph(expanded ? "up" : "down", GREEN, 16), null);
+    toggle.setContentDescription(label + (expanded ? ", развёрнуто" : ", свёрнуто"));
+  }
+
+  private Map<Long, JSONObject> allowedChatSources(JSONArray sources, Map<Long, Boolean> access) {
+    Map<Long, JSONObject> allowed = new LinkedHashMap<>();
+    for (int i = 0; i < sources.length(); i++) {
+      JSONObject source = sources.optJSONObject(i);
+      if (source == null) continue;
+      long id;
+      try {
+        id = Long.parseLong(source.optString("id"));
+      } catch (NumberFormatException ignored) {
+        continue;
+      }
+      if (id <= 0 || !access.computeIfAbsent(id, store::aiAllowed)) continue;
+      JSONObject existing = allowed.putIfAbsent(id, source);
+      if (existing != null && existing.optBoolean("contextOnly") && !source.optBoolean("contextOnly"))
+        allowed.put(id, source);
+    }
+    return allowed;
+  }
+
+  private void appendChatSources(LinearLayout details, Map<Long, JSONObject> sources) {
+    var visible = sources.entrySet().stream()
+        .filter(entry -> !entry.getValue().optBoolean("contextOnly"))
+        .collect(java.util.stream.Collectors.toList());
+    if (visible.isEmpty()) return;
+    gap(details, 6);
+    LinearLayout sourceList = visible.size() == 1 ? details : column();
+    for (var entry : visible) {
+      long id = entry.getKey();
+      String name = entry.getValue().optString("title", "Заметка");
+      LinearLayout source = row();
+      source.setMinimumHeight(dp(34));
+      source.setPadding(dp(8), dp(4), dp(8), dp(4));
+      source.setBackground(ripple(LIME, 8));
+      source.setGravity(Gravity.CENTER_VERTICAL);
+      ImageView icon = new ImageView(this);
+      icon.setImageDrawable(new Glyph("notes", GREEN, 16));
+      source.addView(icon, new LinearLayout.LayoutParams(dp(16), dp(16)));
+      TextView title = text(name, 12, GREEN);
+      title.setTypeface(null, Typeface.BOLD);
+      title.setMaxLines(1);
+      title.setEllipsize(TextUtils.TruncateAt.END);
+      title.setPadding(dp(8), 0, dp(6), 0);
+      source.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+      source.addView(text("›", 18, GREEN));
+      source.setFocusable(true);
+      source.setContentDescription("Открыть заметку: " + name);
+      source.setOnClickListener(v -> openChatSource(id));
+      LinearLayout.LayoutParams sourceParams = new LinearLayout.LayoutParams(-1, -2);
+      sourceParams.topMargin = dp(3);
+      sourceList.addView(source, sourceParams);
+    }
+    if (sourceList != details) appendChatDisclosure(details, "Источники (" + visible.size() + ")", sourceList);
+  }
+
+  private void openChatSource(long id) {
+    // Источник мог быть удалён или уйти в инкогнито уже после построения экрана.
+    if (store.aiAllowed(id)) openNote(id);
+  }
+
   private void chatPage() {
     LinearLayout actions = row();
     actions.addView(
@@ -5923,11 +6051,11 @@ public final class MainActivity extends Activity
               page = "chats";
               render();
             }),
-        new LinearLayout.LayoutParams(dp(36), dp(36)));
+        new LinearLayout.LayoutParams(dp(48), dp(48)));
     String chatTitle = "Новый чат";
     if (chat > 0)
       for (String[] c : store.chats()) if (Long.parseLong(c[0]) == chat) chatTitle = c[1];
-    TextView titleView = text(chatTitle, 14, INK);
+    TextView titleView = text(chatTitle, 18, INK);
     titleView.setTypeface(null, Typeface.BOLD);
     titleView.setSingleLine(true);
     titleView.setEllipsize(TextUtils.TruncateAt.END);
@@ -5941,8 +6069,22 @@ public final class MainActivity extends Activity
     boolean planning = chat > 0 && ChatOrigin.PLAN.equals(store.chatOrigin(chat));
     if (!LocalLlm.enabled(this)) {
       String model = ChatModels.active(prefs, chat);
-      content.addView(compactButton(model.isEmpty() ? "Выбрать модель" : model,
-          false, () -> chooseChatModel(false)));
+      TextView selector = compactButton(model.isEmpty() ? "Выбрать модель" : model,
+          false, () -> chooseChatModel(false));
+      selector.setMinHeight(dp(48));
+      selector.setMaxWidth(dp(240));
+      selector.setSingleLine(true);
+      selector.setEllipsize(TextUtils.TruncateAt.END);
+      selector.setTextSize(13);
+      selector.setPaddingRelative(dp(12), dp(6), dp(12), dp(6));
+      selector.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null,
+          new Glyph("down", GREEN, 16), null);
+      selector.setCompoundDrawablePadding(dp(8));
+      LinearLayout.LayoutParams selectorParams = new LinearLayout.LayoutParams(-2, -2);
+      selectorParams.gravity = Gravity.START;
+      selectorParams.topMargin = dp(6);
+      selectorParams.bottomMargin = dp(6);
+      content.addView(selector, selectorParams);
     }
     Note planOf = planNote > 0 ? store.note(planNote) : null;
     if (planOf != null) {
@@ -6014,6 +6156,7 @@ public final class MainActivity extends Activity
         chatNote(messages, "Или просто пришлите ссылку на видео в чат.");
       }
     }
+    Map<Long, Boolean> sourceAccess = new HashMap<>();
     for (int i = 0; i < history.length(); i++)
       try {
         JSONObject m = history.getJSONObject(i);
@@ -6023,41 +6166,46 @@ public final class MainActivity extends Activity
         ChatMemo.Split part = ChatMemo.split(pictures.text);
         // Варианты ответа агента в чате по заметке хранятся служебной строкой в конце текста.
         PlanChat.Split asked = user ? null : PlanChat.split(part.text);
+        LinearLayout turn = column();
+        turn.setGravity(user ? Gravity.END : Gravity.START);
         LinearLayout bubble = column();
-        bubble.setPadding(dp(11), dp(7), dp(11), dp(8));
-        bubble.setBackground(shape(user ? LIME : part.recap ? RECAP_BG : SURFACE, 10));
+        GradientDrawable bubbleBackground = shape(user ? LIME : part.recap ? RECAP_BG : SURFACE, 16);
+        if (!user) bubbleBackground.setStroke(dp(1), LINE);
+        bubble.setBackground(bubbleBackground);
+        bubble.setPadding(dp(12), dp(9), dp(12), dp(9));
         TextView who =
-            text(user ? "Вы" : part.recap ? "Итог" : "Помощник", 10, part.recap ? GREEN : MUTED);
+            text(user ? "Вы" : part.recap ? "Итог" : "Помощник", 11, part.recap ? GREEN : MUTED);
         who.setTypeface(null, part.recap ? Typeface.BOLD : Typeface.NORMAL);
-        bubble.addView(who);
-        gap(bubble, 2);
+        who.setPaddingRelative(dp(12), 0, dp(12), dp(4));
+        turn.addView(who, new LinearLayout.LayoutParams(-2, -2));
         TextView body = text("", 14, INK);
         body.setLineSpacing(dp(2), 1);
         String said = asked == null ? part.text : asked.text;
         String shown = part.recap ? said.replaceFirst("^Итог\\.?\\s*", "") : said;
-        JSONArray sources = m.getJSONArray("sources");
+        String draftJson = m.optString("draft", "");
+        Map<Long, JSONObject> replySources = allowedChatSources(m.getJSONArray("sources"), sourceAccess);
         JSONObject layout = ChatBlocks.json(m.optString("presentation"));
         boolean eligible = !user && !part.recap && pictures.images.isEmpty() && part.facts.isEmpty()
-            && (asked == null || asked.options.isEmpty()) && m.optString("draft").isEmpty();
+            && (asked == null || asked.options.isEmpty()) && draftJson.isEmpty();
         List<ChatBlocks.Block> designBlocks = experimentalChatBlocks(eligible, shown, layout);
-        var designSources = new JSONArray();
-        if (!designBlocks.isEmpty()) for (int j = 0; j < sources.length(); j++) {
-          JSONObject source = sources.optJSONObject(j);
-          long id = source == null ? 0 : source.optLong("id");
-          if (id > 0 && store.aiAllowed(id)) designSources.put(source);
-        }
-        CharSequence first = designBlocks.isEmpty() ? null : styledAnswer(designBlocks.get(0).text(), designSources);
+        List<ChatBlocks.Block> blocks = eligible && ChatBlocks.version(layout) == 1
+            ? ChatBlocks.parse(shown, layout) : List.of();
+        CharSequence first = !designBlocks.isEmpty() ? styledAnswer(designBlocks.get(0).text(), replySources)
+            : blocks.isEmpty() ? null : styledAnswer(blocks.get(0).text(), replySources);
+        // Если первый блок состоял из отфильтрованных ссылок, не скрываем читаемый ответ.
         if (first != null && first.toString().isBlank()) {
+          blocks = List.of();
           designBlocks = List.of();
           first = null;
         }
-        if (!designBlocks.isEmpty() && "lead".equals(designBlocks.get(0).kind()))
+        if ((!designBlocks.isEmpty() && "lead".equals(designBlocks.get(0).kind()))
+            || (!blocks.isEmpty() && "lead".equals(blocks.get(0).kind())))
           body.setTypeface(null, Typeface.BOLD);
         // Ответы помощника выводим с разметкой, свои сообщения — как есть.
         CharSequence styled =
             user
-                ? linkedAnswer(shown, m.getJSONArray("sources"))
-                : first != null ? first : styledAnswer(shown, sources);
+                ? linkedAnswer(shown, replySources)
+                : first != null ? first : styledAnswer(shown, replySources);
         boolean reveal = revealReply > 0 && revealReply == m.getLong("id") && styled.length() > 0;
         if (!reveal) {
           body.setText(styled);
@@ -6067,18 +6215,7 @@ public final class MainActivity extends Activity
           if (reveal && chatMotion != null) chatMotion.end();
           else messageMenu(shown, user, pictures.images);
         };
-        boolean[] linkTouch = {false};
-        body.setOnTouchListener((view, event) -> {
-          if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
-            int offset = body.getOffsetForPosition(event.getX(), event.getY());
-            linkTouch[0] = offset >= 0 && body.getText() instanceof android.text.Spanned spans
-                && spans.getSpans(offset, offset, ClickableSpan.class).length > 0;
-          }
-          return false;
-        });
-        body.setOnClickListener(v -> {
-          if (!linkTouch[0]) menu.onClick(v);
-        });
+        chatBodyMenu(body, menu);
         bubble.setOnClickListener(menu);
         if (!pictures.images.isEmpty()) {
           bubble.addView(messageImages(pictures.images));
@@ -6090,7 +6227,8 @@ public final class MainActivity extends Activity
         }
         if (!shown.isEmpty() || pictures.images.isEmpty()) bubble.addView(body);
         LinearLayout details = reveal ? column() : bubble;
-        appendDesignedBlocks(details, designBlocks, raw -> styledAnswer(raw, designSources));
+        appendDesignedBlocks(details, designBlocks, raw -> styledAnswer(raw, replySources));
+        appendChatBlocks(details, blocks, replySources, menu);
         if (!part.facts.isEmpty()) {
           // То, что помощник запомнил из этого сообщения, — серым.
           gap(details, 4);
@@ -6104,20 +6242,34 @@ public final class MainActivity extends Activity
             && !asked.options.isEmpty()
             && i == history.length() - 1
             && ChatRunner.running == 0) {
-          gap(details, 6);
-          for (String option : asked.options) {
-            details.addView(
-                compactButton(
-                    option,
-                    false,
-                    () -> {
-                      chatInput.setText(option);
-                      send();
-                    }));
-            gap(details, 4);
+          gap(details, 8);
+          LinearLayout options = column();
+          for (int optionIndex = 0; optionIndex < asked.options.size(); optionIndex++) {
+            String option = asked.options.get(optionIndex);
+            TextView choice = compactButton(option, false, () -> {
+              chatInput.setText(option);
+              send();
+            });
+            choice.setMinHeight(dp(48));
+            choice.setTextSize(14);
+            choice.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            choice.setPaddingRelative(dp(12), dp(8), dp(12), dp(8));
+            String icon = switch (option) {
+              case ProgressCheck.DONE -> "check";
+              case ProgressCheck.ACTIVE -> "clock";
+              case ProgressCheck.LATER -> "bell";
+              case ProgressCheck.DROP -> "close";
+              default -> null;
+            };
+            choice.setCompoundDrawablesRelativeWithIntrinsicBounds(
+                icon == null ? null : new Glyph(icon, GREEN, 17), null, null, null);
+            choice.setCompoundDrawablePadding(dp(9));
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+            if (optionIndex > 0) params.topMargin = dp(4);
+            options.addView(choice, params);
           }
+          details.addView(options);
         }
-        String draftJson = m.optString("draft", "");
         if (!user && !draftJson.isEmpty() && !store.ownsDraft(new JSONObject(draftJson))) {
           chatNote(details, "Черновик доступен на исходном устройстве.");
         } else if (!user && !draftJson.isEmpty()
@@ -6164,42 +6316,26 @@ public final class MainActivity extends Activity
               new LinearLayout.LayoutParams(0, -2, 1));
           details.addView(draftActions);
         }
-        if (sources.length() > 0) {
-          gap(details, 6);
-          for (int j = 0; j < sources.length(); j++) {
-            JSONObject s = sources.getJSONObject(j);
-            if (s.optBoolean("contextOnly")) continue;
-            long id = s.getLong("id");
-            LinearLayout source = row();
-            source.setMinimumHeight(dp(34));
-            source.setPadding(dp(8), dp(4), dp(8), dp(4));
-            source.setBackground(ripple(LIME, 8));
-            source.setGravity(Gravity.CENTER_VERTICAL);
-            ImageView icon = new ImageView(this);
-            icon.setImageDrawable(new Glyph("notes", GREEN, 16));
-            source.addView(icon, new LinearLayout.LayoutParams(dp(16), dp(16)));
-            TextView title = text(s.getString("title"), 12, GREEN);
-            title.setTypeface(null, Typeface.BOLD);
-            title.setMaxLines(1);
-            title.setEllipsize(TextUtils.TruncateAt.END);
-            title.setPadding(dp(8), 0, dp(6), 0);
-            source.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-            source.addView(text("›", 18, GREEN));
-            source.setFocusable(true);
-            source.setContentDescription("Открыть заметку: " + s.getString("title"));
-            source.setOnClickListener(v -> openNote(id));
-            LinearLayout.LayoutParams sourceParams = new LinearLayout.LayoutParams(-1, -2);
-            sourceParams.topMargin = dp(3);
-            details.addView(source, sourceParams);
-          }
-        }
+        appendChatSources(details, replySources);
+        // Картинки и карточки с действиями получают ширину ряда за вычетом бокового отступа.
+        boolean rich = !pictures.images.isEmpty() || !blocks.isEmpty() || !designBlocks.isEmpty()
+            || (reveal ? details.getChildCount() > 0 : bubble.getChildCount() > 1);
         if (reveal) {
           View stages = showChatStages ? chatStages(messages, null) : null;
           bubble.addView(details);
           revealChatReply(scroller, messages, body, styled, details, stages);
         }
-        messages.addView(bubble);
-        gap(messages, 5);
+        turn.addView(bubble, new LinearLayout.LayoutParams(rich ? -1 : -2, -2));
+        LinearLayout.LayoutParams turnParams = new LinearLayout.LayoutParams(-1, -2);
+        if (user) turnParams.setMarginStart(dp(32));
+        else turnParams.setMarginEnd(dp(24));
+        turnParams.bottomMargin = dp(12);
+        messages.addView(turn, turnParams);
+        String requestDetails = m.optString("request_details");
+        if (!user && !requestDetails.isEmpty()) {
+          appendChatDisclosure(messages, "Детали запроса", text(requestDetails, 11, MUTED));
+          gap(messages, 8);
+        }
       } catch (JSONException ignored) {
       }
     if (ChatRunner.running == chat && chat != 0) {
@@ -6258,8 +6394,19 @@ public final class MainActivity extends Activity
       gap(messages, 5);
     }
     if (ChatRunner.usageChat == chat && !ChatRunner.usage.isEmpty() && history.length() > 0) {
-      chatNote(messages, ChatRunner.usage);
-      gap(messages, 5);
+      // A new user turn must not expose the previous assistant message's collapsed usage.
+      String persistedUsage = "";
+      for (int i = history.length() - 1; i >= 0; i--) {
+        JSONObject item = history.optJSONObject(i);
+        if (item != null && "assistant".equals(item.optString("role"))) {
+          persistedUsage = item.optString("request_details");
+          break;
+        }
+      }
+      if (!ChatRunner.usage.equals(persistedUsage)) {
+        chatNote(messages, ChatRunner.usage);
+        gap(messages, 5);
+      }
     }
     gap(content, 4);
     chatNote(
@@ -6298,20 +6445,24 @@ public final class MainActivity extends Activity
                   + "). Присылать их заново не нужно.");
     }
     gap(content, 4);
-    // Одна строка ввода: изображение, поле и отправка.
+    // Вложение, поле и отправка на общей поверхности.
     chatInput = input(planning ? "Сообщение по плану…" : "Сообщение или просьба создать заметку…", true);
-    chatInput.setTextSize(15);
-    chatInput.setPadding(dp(12), dp(9), dp(12), dp(9));
+    chatInput.setTextSize(prefs.getBoolean("large", false) ? 18 : 15);
+    chatInput.setBackground(null);
+    chatInput.setPaddingRelative(dp(8), dp(10), dp(8), dp(10));
     chatInput.setMinLines(1);
     chatInput.setMaxLines(4);
     chatInput.setFilters(new InputFilter[] {new InputFilter.LengthFilter(CHAT_INPUT_LIMIT)});
     chatInput.setText(prefs.getString("chatDraft." + chat, ""));
     LinearLayout composer = row();
-    composer.setGravity(Gravity.BOTTOM);
+    GradientDrawable composerBackground = shape(SURFACE, 28);
+    composerBackground.setStroke(dp(1), LINE);
+    composer.setBackground(composerBackground);
+    composer.setPaddingRelative(dp(4), dp(4), dp(4), dp(4));
     ImageView attach = new ImageView(this);
     attach.setScaleType(ImageView.ScaleType.CENTER);
     attach.setImageDrawable(new Glyph("image", GREEN, 18));
-    attach.setBackground(ripple(SURFACE, 10));
+    attach.setBackground(ripple(SURFACE, 24));
     attach.setContentDescription("Прикрепить изображение");
     attach.setFocusable(true);
     attach.setOnClickListener(
@@ -6319,15 +6470,14 @@ public final class MainActivity extends Activity
           buzz(0);
           pickImage(true);
         });
-    if (!planning) composer.addView(attach, new LinearLayout.LayoutParams(dp(40), dp(40)));
+    if (!planning) composer.addView(attach, new LinearLayout.LayoutParams(dp(48), dp(48)));
     LinearLayout.LayoutParams inputParams = new LinearLayout.LayoutParams(0, -2, 1);
-    inputParams.leftMargin = dp(6);
-    inputParams.rightMargin = dp(6);
+    if (planning) inputParams.setMarginStart(dp(8));
     composer.addView(chatInput, inputParams);
     ImageView sendButton = new ImageView(this);
     sendButton.setScaleType(ImageView.ScaleType.CENTER);
     sendButton.setImageDrawable(new Glyph("send", WHITE, 18));
-    sendButton.setBackground(ripple(FILL, 10));
+    sendButton.setBackground(ripple(FILL, 24));
     sendButton.setContentDescription(ChatRunner.running == 0 ? "Отправить" : "Ожидаем ответ");
     sendButton.setFocusable(true);
     sendButton.setEnabled(ChatRunner.running == 0);
@@ -6337,7 +6487,7 @@ public final class MainActivity extends Activity
           buzz(0);
           send();
         });
-    composer.addView(sendButton, new LinearLayout.LayoutParams(dp(40), dp(40)));
+    composer.addView(sendButton, new LinearLayout.LayoutParams(dp(48), dp(48)));
     content.addView(composer);
     if (LocalLlm.enabled(this) && ChatRunner.running != 0) {
       gap(content, 4);
@@ -6370,7 +6520,7 @@ public final class MainActivity extends Activity
     boolean received = delivery == null;
     String[] titles = {"Отправка", "Обработка", received ? "Ответ получен" : "Получение ответа"};
     LinearLayout labels = column();
-    labels.setPadding(dp(31), dp(5), dp(12), dp(5));
+    labels.setPaddingRelative(dp(34), dp(7), dp(12), dp(7));
     TextView[] steps = new TextView[titles.length];
     for (int i = 0; i < titles.length; i++) {
       TextView step = text(titles[i], 12, received && i == 2 ? GREEN : MUTED);
@@ -6379,24 +6529,32 @@ public final class MainActivity extends Activity
       labels.addView(step);
       steps[i] = step;
     }
+    steps[received ? 2 : 0].setSelected(true);
+    steps[received ? 2 : 0].setTypeface(null, Typeface.BOLD);
     String localStage = LocalLlm.stage();
     if (!received && !localStage.isEmpty()) chatNote(labels, localStage);
     class StagePanel extends FrameLayout {
       final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
       int active = received ? 2 : 0;
-      float pulse = 1;
+      float pulse;
       float connector = received ? 1 : 0;
 
       StagePanel() {
         super(MainActivity.this);
         setWillNotDraw(false);
-        setBackground(shape(SURFACE, 10));
+        GradientDrawable surface = shape(SURFACE, 16);
+        surface.setStroke(dp(1), LINE);
+        setBackground(surface);
         addView(labels, new FrameLayout.LayoutParams(-1, -2));
       }
 
       @Override
       protected void onDraw(Canvas canvas) {
-        float x = dp(15);
+        float x = getLayoutDirection() == View.LAYOUT_DIRECTION_RTL ? getWidth() - dp(16) : dp(16);
+        TextView current = steps[active];
+        paint.setColor(LIME);
+        canvas.drawRoundRect(dp(5), current.getTop(), getWidth() - dp(5),
+            current.getBottom(), dp(8), dp(8), paint);
         for (int i = 0; i < steps.length; i++) {
           float y = steps[i].getTop() + steps[i].getHeight() / 2f;
           if (i + 1 < steps.length) {
@@ -6405,13 +6563,18 @@ public final class MainActivity extends Activity
             canvas.drawRect(x - dp(1), y, x + dp(1), next, paint);
             if (i < active) {
               paint.setColor(GREEN);
-              canvas.drawRect(x - dp(1), y, x + dp(1), y + (next - y) * connector, paint);
+              float progress = i == active - 1 ? connector : 1;
+              canvas.drawRect(x - dp(1), y, x + dp(1), y + (next - y) * progress, paint);
             }
           }
-          paint.setColor(SURFACE);
+          paint.setColor(i == active ? LIME : SURFACE);
           canvas.drawCircle(x, y, dp(6), paint);
+          if (!received && i == active && pulse > 0) {
+            paint.setColor(GREEN);
+            paint.setAlpha(Math.round(54 * (1 - pulse)));
+            canvas.drawCircle(x, y, dp(5) + dp(4) * pulse, paint);
+          }
           paint.setColor(i <= active ? GREEN : LINE);
-          if (!received && i == active) paint.setAlpha((int) (140 + 115 * pulse));
           canvas.drawCircle(x, y, dp(i == active ? 4 : 3), paint);
         }
       }
@@ -6422,19 +6585,23 @@ public final class MainActivity extends Activity
     messages.addView(panel, margins);
     if (!received) {
       steps[0].setTextColor(GREEN);
-      ValueAnimator pulse = ValueAnimator.ofFloat(.15f, 1);
-      pulse.setDuration(680);
-      pulse.setRepeatMode(ValueAnimator.REVERSE);
+      ValueAnimator pulse = ValueAnimator.ofFloat(0f, 1f);
+      pulse.setDuration(1200);
       pulse.setRepeatCount(ValueAnimator.INFINITE);
       pulse.addUpdateListener(animation -> {
         long elapsed = SystemClock.uptimeMillis() - delivery.startedAt;
         int active = delivery.processing && elapsed >= 260 ? 1 : 0;
         if (active != panel.active) {
           steps[panel.active].setTextColor(MUTED);
+          steps[panel.active].setSelected(false);
+          steps[panel.active].setTypeface(null, Typeface.NORMAL);
           panel.active = active;
           steps[active].setTextColor(GREEN);
+          steps[active].setSelected(true);
+          steps[active].setTypeface(null, Typeface.BOLD);
         }
-        panel.connector = Math.min(1f, Math.max(0, elapsed - 260) / 180f);
+        float progress = Math.min(1f, Math.max(0, elapsed - 260) / 220f);
+        panel.connector = progress * (2 - progress);
         panel.pulse = (float) animation.getAnimatedValue();
         panel.invalidate();
       });
@@ -6852,7 +7019,7 @@ public final class MainActivity extends Activity
     dialog.show();
   }
 
-  private CharSequence linkedAnswer(String raw, JSONArray sources) {
+  private CharSequence linkedAnswer(String raw, Map<Long, JSONObject> sources) {
     SpannableStringBuilder out = new SpannableStringBuilder(raw);
     applyNoteLinks(out, sources);
     return out;
@@ -6862,7 +7029,7 @@ public final class MainActivity extends Activity
    * Ответ помощника: сначала лёгкая разметка ({@link Markup}), поверх — ссылки на заметки
    * [[note:N]] из списка источников.
    */
-  private CharSequence styledAnswer(String raw, JSONArray sources) {
+  private CharSequence styledAnswer(String raw, Map<Long, JSONObject> sources) {
     Markup.Result parsed = Markup.parse(raw);
     SpannableStringBuilder out = new SpannableStringBuilder(parsed.text);
     for (Markup.Span s : parsed.spans) {
@@ -6898,10 +7065,8 @@ public final class MainActivity extends Activity
   }
 
   /** Заменяет в собранном тексте токены [[note:N]] на кликабельные «Названия» заметок. */
-  private void applyNoteLinks(SpannableStringBuilder out, JSONArray sources) {
-    Set<Long> allowed = new HashSet<>();
-    for (int i = 0; i < sources.length(); i++) allowed.add(sources.optJSONObject(i).optLong("id"));
-    Matcher m = Pattern.compile("\\[\\[note:(\\d+)]]").matcher(out);
+  private void applyNoteLinks(SpannableStringBuilder out, Map<Long, JSONObject> sources) {
+    Matcher m = Pattern.compile("\\[\\[note:(\\d+)]]").matcher(out.toString());
     int shift = 0;
     while (m.find()) {
       int from = m.start() + shift, to = m.end() + shift;
@@ -6913,19 +7078,13 @@ public final class MainActivity extends Activity
         shift -= to - from;
         continue;
       }
-      if (!allowed.contains(id)) {
+      JSONObject source = sources.get(id);
+      if (source == null) {
         out.replace(from, to, ""); // ссылки на чужие источники не показываем
         shift -= to - from;
         continue;
       }
-      String title = "Заметка";
-      for (int i = 0; i < sources.length(); i++) {
-        JSONObject source = sources.optJSONObject(i);
-        if (source.optLong("id") == id) {
-          title = source.optString("title", "Заметка");
-          break;
-        }
-      }
+      String title = source.optString("title", "Заметка");
       if (title.length() > 44) title = title.substring(0, 44) + "…";
       String label = "«" + title + "»";
       out.replace(from, to, label);
@@ -6940,7 +7099,7 @@ public final class MainActivity extends Activity
             }
 
             public void onClick(View v) {
-              openNote(id);
+              openChatSource(id);
             }
           },
           from,

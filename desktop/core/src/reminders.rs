@@ -466,6 +466,13 @@ struct LastMove {
     after: Schedule,
 }
 
+pub(crate) fn write_progress_move(st: &Store, note: &Note, target: i64) -> Result<()> {
+    let before = Schedule::read(st, note)?;
+    let after = Schedule { at: target, repeat: 0, times: None };
+    let stamp = after.write(st, note)?;
+    st.set_setting(LAST_MOVE, &serde_json::to_string(&LastMove { id: note.id, stamp, target, before, after })?)
+}
+
 pub fn move_event<Tz: TimeZone>(st: &Store, id: i64, stamp: i64, occurrence: i64, target: i64, now: i64, tz: &Tz) -> Result<()> {
     anyhow::ensure!(target > now && target != occurrence, "Выберите другое будущее время");
     let tx = st.conn.unchecked_transaction()?;

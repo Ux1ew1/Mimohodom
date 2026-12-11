@@ -248,6 +248,7 @@ fn limit_errors_and_retry() {
     assert!(last_log(&st).starts_with("Просмотрено записей: 1 из 1."), "{}", last_log(&st));
     assert_eq!(st["failed"], 0);
     // Дневной лимит: четыре запроса уже потрачены.
+    dispatch(&app, "save_note", json!({"id":1,"title":"Одна","body":"Свежая правка"})).unwrap();
     let day = chrono::Local::now().format("%Y-%m-%d").to_string();
     dispatch(&app, "setting_set", json!({"key": "analysis.day", "value": day})).unwrap();
     dispatch(&app, "setting_set", json!({"key": "analysis.count", "value": "4"})).unwrap();
@@ -258,6 +259,40 @@ fn limit_errors_and_retry() {
     // Лимит можно снять.
     dispatch(&app, "setting_set", json!({"key": "ai.unlimited", "value": "1"})).unwrap();
     assert_eq!(state(&app)["unlimited"], true);
+}
+
+#[test]
+fn progress_answers_and_followup_work_without_a_cloud_key() {
+    use mimo_core::store::now_ms;
+    let app = App::open_memory(&temp("local-progress")).unwrap();
+    let at = now_ms() + 10 * 60_000;
+    let plan = json!({"v":1,"nodes":[{"id":"a","k":"step","t":"Сдать","c":[{"id":"b","k":"item","t":"Проверить"}]}]});
+    let a = dispatch(&app,"save_note",json!({"title":"Сдать","reminder":at,"important":true,"plan":plan.to_string()})).unwrap();
+    let b = dispatch(&app,"save_note",json!({"title":"Встреча","reminder":at+60_000,"lead":30})).unwrap();
+    assert_eq!(dispatch(&app,"progress_now",json!({})).unwrap(),2);
+    assert_eq!(dispatch(&app,"progress_now",json!({})).unwrap(),0);
+    let chats = dispatch(&app,"chats",json!({})).unwrap();
+    let qa = chats.as_array().unwrap().iter().find(|c| c["progress"]["sources"][0]["id"]==a["id"]).unwrap();
+    let qb = chats.as_array().unwrap().iter().find(|c| c["progress"]["sources"][0]["id"]==b["id"]).unwrap();
+    dispatch(&app,"progress_action",json!({"message":qa["progress"]["id"],"action":"rename","title":"Уточнённое дело"})).unwrap();
+    dispatch(&app,"chat_send",json!({"chat":qa["id"],"text":"Сделано"})).unwrap();
+    assert!(dispatch(&app,"progress_answer",json!({"chat":qa["id"],"message":qa["progress"]["id"],"answer":"Сделано"})).is_err());
+    let messages = dispatch(&app,"chat_messages",json!({"chat":qa["id"]})).unwrap();
+    let done = messages.as_array().unwrap().last().unwrap();
+    dispatch(&app,"progress_action",json!({"message":done["id"],"action":"complete"})).unwrap();
+    let a = dispatch(&app,"note",json!({"id":a["id"]})).unwrap();
+    let plan:Value = serde_json::from_str(a["plan"].as_str().unwrap()).unwrap();
+    assert_eq!(a["title"],"Уточнённое дело");
+    assert_eq!(a["importantDone"],true);
+    assert_eq!(plan["nodes"][0]["c"][0]["d"],true);
+    dispatch(&app,"progress_answer",json!({"chat":qb["id"],"message":qb["progress"]["id"],"answer":"Отложить"})).unwrap();
+    let messages=dispatch(&app,"chat_messages",json!({"chat":qb["id"]})).unwrap();
+    let later=messages.as_array().unwrap().last().unwrap();
+    dispatch(&app,"progress_action",json!({"message":later["id"],"action":"day"})).unwrap();
+    let b=dispatch(&app,"note",json!({"id":b["id"]})).unwrap();
+    assert_eq!(b["reminder"],at+60_000+86_400_000);
+    assert_eq!(b["lead"],30);
+    assert!(dispatch(&app,"progress_action",json!({"message":later["id"],"action":"day"})).is_err());
 }
 
 #[test]

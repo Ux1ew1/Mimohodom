@@ -5,7 +5,7 @@
   "description": "Мимоходом для Windows и macOS",
   "scripts": {
     "dev": "tauri dev",
-    "build": "tauri build",
+    "build": "node scripts/build-desktop.cjs",
     "dev:web": "cargo run -p mimo-core --example dev -- target/dev-data 5173"
   },
   "devDependencies": {

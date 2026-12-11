@@ -4,6 +4,9 @@
 pub mod assistant;
 pub mod chat;
 pub mod checkin;
+mod attention;
+pub(crate) mod progress;
+pub mod local;
 pub mod folders;
 pub mod keys;
 pub(crate) mod memory;

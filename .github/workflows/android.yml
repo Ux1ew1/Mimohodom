@@ -179,6 +179,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
       - name: Install both macOS targets
         if: runner.os == 'macOS'
@@ -226,11 +227,11 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ env.PUBLISH_DESKTOP == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ env.PUBLISH_DESKTOP == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
-        run: npx tauri build --bundles nsis --config (Join-Path $env:RUNNER_TEMP 'desktop-update.json')
+        run: npm run build -- --bundles nsis --config (Join-Path $env:RUNNER_TEMP 'desktop-update.json')
       - name: Build universal macOS installer (unsigned)
         if: runner.os == 'macOS' && env.SIGN_MAC != 'true'
         shell: pwsh
-        run: npx tauri build --target universal-apple-darwin --config (Join-Path $env:RUNNER_TEMP 'desktop-update.json')
+        run: npm run build -- --target universal-apple-darwin --config (Join-Path $env:RUNNER_TEMP 'desktop-update.json')
       - name: Build installer (signed, Windows)
         if: ${{ matrix.os == 'windows-2022' && env.SIGN_WIN == 'true' }}
         shell: pwsh
@@ -247,7 +248,7 @@ jobs:
           Remove-Item $pfx
           $cfg = Join-Path $env:RUNNER_TEMP 'sign.json'
           @{ bundle = @{ windows = @{ certificateThumbprint = $cert.Thumbprint; digestAlgorithm = 'sha256'; timestampUrl = 'http://timestamp.digicert.com' } } } | ConvertTo-Json -Depth 5 | Set-Content -Path $cfg -Encoding utf8
-          npx tauri build --bundles nsis --config (Join-Path $env:RUNNER_TEMP 'desktop-update.json') --config $cfg
+          npm run build -- --bundles nsis --config (Join-Path $env:RUNNER_TEMP 'desktop-update.json') --config $cfg
       - name: Build installer (signed and notarized, macOS)
         if: ${{ matrix.os == 'macos-14' && env.SIGN_MAC == 'true' }}
         env:
@@ -264,7 +265,7 @@ jobs:
           if ($env:PUBLISH_DESKTOP -eq 'true' -and (!$env:APPLE_SIGNING_IDENTITY -or !$env:APPLE_ID -or !$env:APPLE_PASSWORD -or !$env:APPLE_TEAM_ID)) {
             throw "Configure Apple signing identity and notarization credentials"
           }
-          npx tauri build --target universal-apple-darwin --config (Join-Path $env:RUNNER_TEMP 'desktop-update.json')
+          npm run build -- --target universal-apple-darwin --config (Join-Path $env:RUNNER_TEMP 'desktop-update.json')
       - name: Upload installers
         uses: actions/upload-artifact@v4
         with:

@@ -239,7 +239,7 @@ function draftFromNote(n) {
     title: n.title_auto ? "" : n.title, body: n.body, images: [...n.images], folder: n.folder,
     reminder: n.reminder, repeat: n.repeat, lead: n.lead, reminderTimes: n.reminderTimes,
     plan: n.plan, stack: n.stack, member_of: n.member_of, suggestion: n.suggestion || 0, suggestionDates: n.suggestionDates,
-    important: n.important, importantDone: n.importantDone, urgentLead: n.urgentLead,
+    important: n.important, importantDone: n.importantDone, urgentLead: n.urgentLead, attention: n.attention,
     reason: n.suggestion_reason || "",
   };
 }
@@ -249,7 +249,7 @@ async function openNote(id, query = "") {
   const returnTo = query ? { query, folder: S.folder, scroll: $("#notes").scrollTop, id } : null;
   if (!(await leaveEditor())) return;
   const previous = S.draft;
-  const n = await rpc("note", { id, query });
+  const n = await rpc("note", { id, query, opened: true });
   if (openGeneration !== generation || S.draft !== previous || S.dirty || S.editorBusy || S.addingImages
       || (returnTo && (returnTo.query !== $("#search").value || returnTo.query !== S.query || returnTo.folder !== S.folder))) return;
   if (!n) { await reload(); return; }
@@ -864,6 +864,7 @@ function renderEditor() {
     status.textContent = d.importantDone ? "Вернуть в работу" : "Отметить выполненной";
   }
   const foot = el("div", { class: "foot" }, el("div", { class: "grow", id: "e-state", role: "status" }),
+    !privateFolder && d.attention >= 0 ? el("span", { class: "note", text: "Внимание помощника · " + d.attention + " из 8" }) : null,
     d.id && !privateFolder ? el("button", { class: "secondary", text: "Обсудить", onclick: async () => {
       try {
         if (!(await leaveEditor())) return;
@@ -1014,7 +1015,10 @@ const HINTS = ["Что у меня запланировано на неделю?
 const MAX_ATTACH = 6;
 
 async function loadAi() { S.ai = await rpc("ai_state"); return S.ai; }
-function aiReady(model = "") { return S.ai?.hasKey && (model || S.ai.model); }
+function localAi() { return S.ai?.local?.mode === "local"; }
+function aiReady(model = "") {
+  return localAi() ? S.ai.local.runner && !!S.ai.local.model : S.ai?.hasKey && (model || S.ai.model);
+}
 
 let chatSearchGeneration = 0;
 async function searchChats() {
@@ -1040,7 +1044,7 @@ function renderChatList() {
   const searching = !!$("#chat-search").value.trim();
   const chats = (searching ? S.chatMatches : S.chats).filter(c =>
     S.chatFilter === "all" || (S.chatFilter === "notes" ? c.by_note : !c.by_note && !c.by_agent));
-  const question = !searching && S.chatFilter === "all" && S.chats.find(c => c.question);
+  const question = !searching && S.chatFilter === "all" && S.chats.find(c => c.progress || c.question);
   if (question) box.append(assistantReplyCard(question));
   if (!chats.length) box.append(el("div", { class: "chat-note", text: searching ? "Совпадений нет" : "Чатов пока нет" }));
   let previousDay = null;
@@ -1072,6 +1076,9 @@ async function newChat(text) {
   } catch (e) { fail(e); }
 }
 function assistantReplyCard(chat) {
+  if (chat.progress) return el("div", { class: "assist-card chat-question" },
+    el("div", { class: "kind", text: "Как продвигается?" }),
+    el("div", { class: "why", text: chat.progress.body }), progressOffer(chat.progress));
   const question = chat.question.replace(/\[\[memo]][\s\S]*?(\[\[\/memo]]|$)/g, "").replace(/\[\[[^\]\n]*]]/g, "").trim();
   return el("div", { class: "offer assist-card chat-question" },
     el("div", { class: "kind", text: "Помощник ждёт ответа" }),
@@ -1086,6 +1093,40 @@ function assistantReplyCard(chat) {
         showView();
       } catch (e) { fail(e); }
     } }));
+}
+
+function progressOffer(message) {
+  const d = message.draft;
+  const box = el("div", { class: "offer" });
+  const refresh = async () => {
+    if (S.view === "assistant") { await afterAssistChange(); return; }
+    S.chats = await rpc("chats");
+    if (S.chat === message.chat) await refreshChat();
+    if (S.view === "chat") renderChatList();
+  };
+  const button = (label, cmd, args) => el("button", { class: "compact", text: label, onclick: async e => {
+    const clicked = e.currentTarget;
+    for (const btn of box.querySelectorAll("button")) btn.disabled = true;
+    try {
+      if (args.action === "rename") {
+        const title = await askText("Уточнить название заметки", message.sources?.[0]?.title || "", "Сохранить");
+        if (!title?.trim()) return;
+        args = { ...args, title };
+      }
+      await rpc(cmd, { message: message.id, chat: message.chat, ...args });
+      await refresh();
+      if (cmd === "progress_action" && !["dismiss", "rename"].includes(args.action)) await reload();
+    } catch (error) { fail(error); }
+    finally { if (clicked.isConnected) for (const btn of box.querySelectorAll("button")) btn.disabled = false; }
+  } });
+  const act = (label, action) => button(label, "progress_action", { action });
+  const buttons = d.phase === "question" ? [
+    ...(d.options || []).map(answer => button(answer, "progress_answer", { answer })),
+    act("Уточнить название", "rename"),
+  ] : d.phase === "later" ? [act("На день", "day"), act("На неделю", "week"), act("Не переносить", "dismiss")]
+    : [...(d.phase === "done" ? [act("Выполнено", "complete")] : []), act("В корзину", "trash"), act("Оставить", "dismiss")];
+  box.append(el("div", { class: "btns" }, buttons));
+  return box;
 }
 
 async function selectChatModel() {
@@ -1286,6 +1327,7 @@ function bubble(m) {
         el("span", { "aria-hidden": "true", text: "▤" }), el("span", { class: "n", text: s.title }), el("span", { class: "arrow", text: "›" })));
     }
     if (m.draft?.device) b.append(el("div", { class: "muted" }, "Черновик доступен на исходном устройстве."));
+    else if (m.draft?.kind === "desktop_progress" && S.messages.at(-1)?.id === m.id) b.append(progressOffer(m));
     else if (["desktop_command","desktop_undo"].includes(m.draft?.kind)) b.append(commandOffer(m));
     else if (m.draft && m.draft.kind === "reminders") b.append(remindersOffer(m));
     else if (m.draft && m.draft.title) b.append(draftOffer(m));
@@ -1313,7 +1355,9 @@ function renderChat() {
   const host = $("#chat-main"); host.replaceChildren();
   if (S.chat === null) {
     host.append(el("div", { class: "chat-empty" }, el("h2", { text: "Спросите о своих заметках" }),
-      el("div", { class: "chat-note", style: "margin-bottom:12px", text: aiReady() ? "Помощник отвечает по вашим заметкам и может создать новую. Запросы идут в Polza.AI и оплачиваются с вашего баланса." : "Чтобы начать, укажите ключ Polza.AI и модель в настройках." }),
+      el("div", { class: "chat-note", style: "margin-bottom:12px", text: localAi()
+        ? (aiReady() ? "Текстовые ответы готовятся на этом компьютере." : "Импортируйте модель GGUF в настройках ИИ.")
+        : aiReady() ? "Помощник отвечает по вашим заметкам и может создать новую. Запросы идут в Polza.AI и оплачиваются с вашего баланса." : "Чтобы начать, укажите ключ Polza.AI и модель в настройках." }),
       aiReady() ? el("div", { class: "hints" }, el("button", { class: "compact main", text: "Новый чат", onclick: () => newChat() }), HINTS.map((h) => el("button", { class: "compact", text: h, onclick: () => newChat(h) })))
         : el("button", { class: "compact main", text: "Открыть настройки ИИ", onclick: () => { S.view = "settings"; showView(); } })));
     return;
@@ -1323,7 +1367,7 @@ function renderChat() {
   host.append(el("div", { class: "chat-head" },
     el("button", { class: "more back", title: "К списку чатов", "aria-label": "К списку чатов", onclick: () => { S.chat = null; renderChatList(); renderChat(); } }, "‹"),
     el("div", { class: "t", text: c ? c.title : "Чат" }),
-    el("button", { class: "compact chat-model", text: S.chatModel || S.ai.model || "Модель",
+    el("button", { class: "compact chat-model", disabled: localAi(), text: localAi() ? S.ai.local.model || "Локальная GGUF" : S.chatModel || S.ai.model || "Модель",
       title: "Выбрать модель чата", "aria-label": "Выбрать модель чата", onclick: () => selectChatModel().catch(fail) }),
     el("button", { class: "more", title: "Меню чата", "aria-label": "Меню чата", onclick: chatMenu }, "⋮")));
   const list = el("div", { class: "msgs", id: "chat-msgs" });
@@ -1333,17 +1377,20 @@ function renderChat() {
   }
   for (const m of S.messages) list.append(bubble(m));
   if (st.running === S.chat) {
-    list.append(el("div", { class: "waiting" }, el("div", { class: "spinner", role: "status", "aria-label": "Ждём ответ" }), "Помощник думает…"));
+    list.append(el("div", { class: "waiting" }, el("div", { class: "spinner", role: "status", "aria-label": "Ждём ответ" }),
+      st.local_running ? "Локальная модель готовит ответ…" : "Помощник думает…", st.local_running
+        ? el("button", { class: "compact", text: "Отменить", onclick: () => rpc("chat_cancel_local",{chat:S.chat}).catch(fail) }) : null));
     list.append(el("div", { id: "chat-partial", class: "bubble assistant txt" + (st.partial ? "" : " hidden"), text: st.partial || "" }));
   }
   else if (st.error && st.error_chat === S.chat) {
     const last = S.messages.at(-1);
     list.append(el("div", { class: "chat-error" }, el("span", { text: st.error }),
       last?.role === "user" && last.id === st.failed_message ? el("button", { class: "compact",
-        text: S.ai.fallbackModel ? "Повторить на " + S.ai.fallbackModel : "Повторить",
+        text: !localAi() && S.ai.fallbackModel ? "Повторить на " + S.ai.fallbackModel : "Повторить",
         onclick: () => retryChat().catch(fail) }) : null));
   } else if (st.usage && st.usage_chat === S.chat && S.messages.length) list.append(el("div", { class: "chat-note", text: st.usage }));
-  if (!aiReady(S.chatModel)) list.append(el("div", { class: "chat-error" }, "Нет ключа Polza.AI или модели.", el("button", { class: "compact", text: "Настройки ИИ", onclick: () => { S.view = "settings"; showView(); } })));
+  if (!aiReady(S.chatModel) && S.messages.at(-1)?.draft?.kind !== "desktop_progress") list.append(el("div", { class: "chat-error" },
+    localAi() ? "Импортируйте модель GGUF." : "Нет ключа Polza.AI или модели.", el("button", { class: "compact", text: "Настройки ИИ", onclick: () => { S.view = "settings"; showView(); } })));
   host.append(list);
   const text = el("textarea", { id: "chat-text", rows: 1, placeholder: "Сообщение", "aria-label": "Сообщение",
     oninput: (e) => { e.target.style.height = "auto"; e.target.style.height = Math.min(180, e.target.scrollHeight) + "px"; },
@@ -1353,13 +1400,14 @@ function renderChat() {
   host.append(el("div", { class: "chat-input" },
     el("div", { class: "strip", id: "chat-attach", style: "padding:0 0 8px" }),
     el("div", { class: "row2" },
-      el("button", { class: "round attach", title: "Приложить картинки", "aria-label": "Приложить картинки", onclick: () => pick.click() }, "+"), pick,
+      localAi() ? null : el("button", { class: "round attach", title: "Приложить картинки", "aria-label": "Приложить картинки", onclick: () => pick.click() }, "+"), pick,
       text,
       el("button", { class: "round send", id: "chat-send", title: "Отправить", "aria-label": "Отправить", disabled: busy, onclick: () => sendChat() }, "➤")),
-    el("div", { class: "chat-note", style: "margin-top:4px", text: "Enter — отправить, Shift+Enter — новая строка. Картинки можно вставить или перетащить." })));
-  host.onpaste = (e) => { const files = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith("image/")); if (files.length) { e.preventDefault(); attachFiles(files); } };
+    el("div", { class: "chat-note", style: "margin-top:4px", text: localAi() ? "Enter — отправить, Shift+Enter — новая строка."
+      : "Enter — отправить, Shift+Enter — новая строка. Картинки можно вставить или перетащить." })));
+  host.onpaste = (e) => { const files = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith("image/")); if (files.length && !localAi()) { e.preventDefault(); attachFiles(files); } };
   host.ondragover = (e) => e.preventDefault();
-  host.ondrop = (e) => { e.preventDefault(); attachFiles([...e.dataTransfer.files]); };
+  host.ondrop = (e) => { e.preventDefault(); if (!localAi()) attachFiles([...e.dataTransfer.files]); };
   renderAttach();
   list.scrollTop = list.scrollHeight;
 }
@@ -1429,7 +1477,7 @@ async function afterAssistChange() { await reload(); await renderAssist(true); }
 async function renderAssist(force = false) {
   const root = $("#assistant"); if (!root) return;
   const [a, chats] = await Promise.all([rpc("assist_state"), rpc("chats")]);
-  const question = chats.find(chat => chat.question);
+  const question = chats.find(chat => chat.progress || chat.question);
   S.assist = a;
   const sig = JSON.stringify([a, question]);
   if (!force && sig === S.assistSig) return;
@@ -1467,10 +1515,14 @@ async function renderAssist(force = false) {
   unl.checked = a.unlimited;
   root.append(el("div", { class: "row" }, el("label", { class: "toggle" }, bg, "Проверять новые и изменённые заметки в фоне (раз в 6 часов, пока приложение открыто)")),
     el("div", { class: "row" }, el("label", { class: "toggle" }, unl, "Снять дневной лимит (" + a.limit + " запроса)")));
+  root.append(el("label", { class: "row toggle" }, el("input", { type: "checkbox", checked: a.attention, onchange: async e => {
+    try { await rpc("setting_set", { key: "attention.enabled", value: e.target.checked ? "1" : "0" }); await renderAssist(true); }
+    catch (error) { e.target.checked = !e.target.checked; fail(error); }
+  } }), "Баллы внимания для новых заметок (эксперимент)"));
 
   // Вопросы о планах
   root.append(el("h2", { text: "Вопросы о планах" }));
-  root.append(el("div", { class: "note", text: "Помощник сам пишет в ИИ-чат: спрашивает, что у вас запланировано, и записывает итог заметкой. Если не отвечать на три вопроса подряд, он замолчит, пока вы не ответите." }));
+  root.append(el("div", { class: "note", text: "Помощник задаёт вопросы о текущих делах без облачного запроса. С Polza.AI также доступны общие вопросы о планах." }));
   const ci = a.checkin;
   const on = el("input", { type: "checkbox", onchange: async (e) => { try { await rpc("checkin_set", { on: e.target.checked }); await renderAssist(true); } catch (er) { fail(er); } } });
   on.checked = ci.on;
@@ -1482,7 +1534,12 @@ async function renderAssist(force = false) {
     EVERY.map(([v, t]) => el("option", { value: String(v), text: t })));
   every.value = String(ci.every);
   root.append(el("div", { class: "row" }, el("label", { class: "toggle" }, on, "Задавать вопросы"), ci.on ? [el("span", { text: "в" }), time, every] : null,
-    el("button", { class: "secondary", text: "Спросить сейчас", disabled: !a.ready || !!run.checkin_running, onclick: async () => { try { await rpc("checkin_now"); toast("Помощник готовит вопрос…"); await renderAssist(true); } catch (e) { fail(e); } } })));
+    el("button", { class: "secondary", text: "Спросить о делах", onclick: async () => {
+      try { const count = await rpc("progress_now"); if (!count) toast("Сейчас нет дел, о которых пора спросить"); await renderAssist(true); } catch (error) { fail(error); }
+    } }),
+    a.ready ? el("button", { class: "secondary", text: "Спросить о планах через ИИ", disabled: !!run.checkin_running, onclick: async () => {
+      try { await rpc("checkin_now"); toast("Помощник готовит вопрос…"); await renderAssist(true); } catch (e) { fail(e); }
+    } }) : null));
   const ciNote = ci.paused ? "Помощник замолчал: вы не отвечали на последние вопросы. Ответьте на любой из них в чате или нажмите «Спросить сейчас»."
     : ci.on && ci.next > 0 ? "Следующий вопрос: " + fmtDate(ci.next) + (ci.status ? ". " + ci.status : "") : ci.status;
   if (ciNote) root.append(el("div", { class: "note", text: ciNote }));
@@ -1618,6 +1675,14 @@ function proposalCard(p, a) {
   card.append(el("div", { class: "kind" + (p.type === "task" || p.type === "question" ? " plain" : ""), text: KINDS[p.type] || p.type }), el("div", { class: "why", text: p.reason }));
   card.append(el("div", { class: "chips" }, (p.source_notes || []).map((s) => el("button", { class: "chip", title: s.title, text: s.title, onclick: () => goNote(s.id) }))));
   const dismiss = el("button", { class: "compact", text: "Скрыть", onclick: async () => { try { await rpc("proposal_dismiss", { id: p.id }); await renderAssist(true); } catch (e) { fail(e); } } });
+  if (p.type === "question") {
+    const input = el("input",{class:"field",maxlength:300,placeholder:"Ваш ответ","aria-label":"Ответ помощнику"});
+    card.append(el("p",{text:p.body}), input, el("div",{class:"btns"},
+      el("button",{class:"compact main",text:"Ответить",onclick:async () => {
+        try { await rpc("proposal_answer",{id:p.id,answer:input.value}); await renderAssist(true); } catch (error) { fail(error); }
+      }}), dismiss));
+    return card;
+  }
   const running = a.running.summary_running === p.id;
   const sum = p._summary;
   let draftTitle = p.title, draftBody = p.body, canCreate = p.type !== "link";
@@ -1645,7 +1710,33 @@ function proposalCard(p, a) {
 // ---------- настройки ИИ ----------
 function renderAiSettings(root) {
   const ai = S.ai;
-  root.append(el("h2", { text: "ИИ (Polza.AI)" }));
+  root.append(el("h2", { text: "ИИ" }));
+  const mode = el("select",{class:"field",disabled:!!ai.state.running,onchange:async e => {
+    try {
+      await rpc("ai_local_mode",{mode:e.target.value});
+      S.attach = [];
+      await loadAi(); await renderSettings();
+    } catch (error) { e.target.value = ai.local?.mode || "cloud"; fail(error); }
+  }}, el("option",{value:"cloud",text:"Polza.AI"}), el("option",{value:"local",text:"Локальная модель GGUF"}));
+  mode.value = ai.local?.mode || "cloud";
+  root.append(el("label",{class:"row"},"Режим ИИ",mode));
+  if (localAi()) {
+    root.append(el("p",{class:"note",text:"Текстовый чат работает на компьютере без ключа Polza.AI. Фоновые облачные запросы приостановлены."}),
+      el("p",{class:"note",text:ai.local.model || "Модель ещё не импортирована."}));
+    if (tauri?.core && ai.local.runner) {
+      root.append(el("button",{class:"secondary",text:"Импортировать GGUF",onclick:async e => {
+        const button = e.currentTarget;
+        button.disabled = true;
+        button.textContent = "Импорт GGUF…";
+        try {
+          const model = await tauri.core.invoke("import_gguf");
+          if (model) { toast("Модель импортирована"); await loadAi(); await renderSettings(); }
+        } catch (error) { fail(error); }
+        finally { button.disabled = false; button.textContent = "Импортировать GGUF"; }
+      }}));
+    } else if (!ai.local.runner) root.append(el("p",{class:"note",text:"Движок GGUF отсутствует в этой сборке."}));
+    return;
+  }
   root.append(el("div", { class: "note", text: "Чат отвечает по вашим заметкам через облако Polza.AI; запросы оплачиваются с вашего баланса. Ключ хранится в системном хранилище (Диспетчер учётных данных Windows или Связка ключей macOS), не попадает в экспорт и не передаётся на телефон." }));
   const key = el("input", { class: "field grow", type: "password", autocomplete: "off", placeholder: ai.hasKey ? "Ключ сохранён · введите новый, чтобы заменить" : "Ключ API Polza.AI" });
   root.append(el("div", { class: "row" }, key,
