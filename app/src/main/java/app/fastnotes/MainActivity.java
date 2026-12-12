@@ -11668,8 +11668,11 @@ public final class MainActivity extends Activity
     private void show(boolean above) {
       if (items.isEmpty()) return;
       FrameLayout outer = new FrameLayout(MainActivity.this);
-      int shadow = dp(12);
+      // Тень карточки рисуется в прозрачных полях окна.
+      int shadow = dp(24);
       outer.setPadding(shadow, shadow, shadow, shadow);
+      outer.setClipToPadding(false);
+      outer.setClipChildren(false);
       LinearLayout card = column();
       card.setPadding(dp(6), dp(6), dp(6), dp(6));
       GradientDrawable background = shape(SURFACE, 14);
