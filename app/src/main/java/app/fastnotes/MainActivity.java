@@ -56,7 +56,7 @@ public final class MainActivity extends Activity
       SURFACE = 0xFFFFFFFF,
       RED = 0xFFA74335,
       STROKE = 0xFFAEBBA8,
-      DOCK = 0xF2FFFFFF,
+      DOCK = 0xB8FFFFFF,
       STACK_BG = 0xFFF0E8FA,
       STACK_FG = 0xFF75449B,
       STACK_LAYER = 0xFFE1CEEF,
@@ -88,7 +88,7 @@ public final class MainActivity extends Activity
       SURFACE = 0xFF1A2420;
       RED = 0xFFE5877A;
       STROKE = 0xFF3A4A41;
-      DOCK = 0xF21A2420;
+      DOCK = 0xB81A2420;
       STACK_BG = 0xFF2C2338;
       STACK_FG = 0xFFCDA9E8;
       STACK_LAYER = 0xFF3A2D49;
@@ -106,7 +106,7 @@ public final class MainActivity extends Activity
       SURFACE = 0xFFFFFFFF;
       RED = 0xFFA74335;
       STROKE = 0xFFAEBBA8;
-      DOCK = 0xF2FFFFFF;
+      DOCK = 0xB8FFFFFF;
       STACK_BG = 0xFFF0E8FA;
       STACK_FG = 0xFF75449B;
       STACK_LAYER = 0xFFE1CEEF;
@@ -1148,14 +1148,15 @@ public final class MainActivity extends Activity
     dockFade.setBackground(
         new GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
-            new int[] {pageColor() & 0x00FFFFFF, pageColor()}));
+            new int[] {pageColor() & 0x00FFFFFF, (pageColor() & 0x00FFFFFF) | 0x66000000}));
     frame.addView(dockFade, new FrameLayout.LayoutParams(-1, dp(110), Gravity.BOTTOM));
     dock = new FrameLayout(this);
     dock.setClipChildren(false);
     dock.setClipToPadding(false);
     FrameLayout island = new FrameLayout(this);
-    GradientDrawable background = shape(DOCK, 20);
-    background.setStroke(dp(1), LINE);
+    int dockBorder = (STROKE & 0x00FFFFFF) | 0x99000000;
+    GradientDrawable background = shape(DOCK, 24);
+    background.setStroke(dp(1), dockBorder);
     island.setBackground(background);
     island.setElevation(dp(8));
     dock.addView(island, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
@@ -1169,7 +1170,7 @@ public final class MainActivity extends Activity
     // Подсветка активной вкладки лежит под значками и скользит к новой вкладке.
     int step = itemWidth + itemGap;
     View marker = new View(this);
-    marker.setBackground(shape(LIME, 14));
+    marker.setBackground(shape(FILL, 23));
     FrameLayout.LayoutParams markerParams = new FrameLayout.LayoutParams(itemWidth, dp(46));
     markerParams.leftMargin = itemGap;
     markerParams.topMargin = dp(9);
@@ -1189,15 +1190,17 @@ public final class MainActivity extends Activity
     marker.setAlpha(startAlpha);
     String[] labels = {"Заметки", "Записать", "ИИ-чат"};
     String[] icons = {"notes", "add", "chat"};
+    int[] idleColors = {MUTED, GREEN, MUTED};
     ImageView[] views = new ImageView[labels.length];
     for (int i = 0; i < labels.length; i++) {
       final int target = i;
-      boolean add = i == 1;
       ImageView item = new ImageView(this);
       item.setScaleType(ImageView.ScaleType.CENTER);
-      item.setImageDrawable(new Glyph(icons[i], add ? WHITE : MUTED, 24));
-      if (!add) item.setColorFilter(i == (animate ? from : to) ? GREEN : MUTED);
-      item.setBackground(ripple(add ? FILL : android.graphics.Color.TRANSPARENT, 14));
+      item.setImageDrawable(new Glyph(icons[i], WHITE, 24));
+      item.setColorFilter(i == (animate ? from : to) ? WHITE : idleColors[i]);
+      int rippleColor = i == to ? 0x33FFFFFF : (GREEN & 0x00FFFFFF) | 0x26000000;
+      item.setBackground(new RippleDrawable(
+          android.content.res.ColorStateList.valueOf(rippleColor), null, shape(WHITE, 23)));
       item.setContentDescription(labels[i]);
       item.setFocusable(true);
       item.setClickable(true);
@@ -1216,7 +1219,7 @@ public final class MainActivity extends Activity
     more.setScaleType(ImageView.ScaleType.CENTER);
     more.setImageDrawable(new Glyph("more", MUTED, 24));
     GradientDrawable menuBackground = shape(DOCK, 16);
-    menuBackground.setStroke(dp(1), LINE);
+    menuBackground.setStroke(dp(1), dockBorder);
     more.setBackground(new RippleDrawable(
         android.content.res.ColorStateList.valueOf(0x2028634B), menuBackground, null));
     more.setElevation(dp(8));
@@ -1240,10 +1243,10 @@ public final class MainActivity extends Activity
             float f = (float) a.getAnimatedValue();
             marker.setTranslationX(step * (startIndex + (endIndex - startIndex) * f));
             marker.setAlpha(startAlpha + (endAlpha - startAlpha) * f);
-            if (from >= 0 && from != 1)
-              views[from].setColorFilter((int) argb.evaluate(f, GREEN, MUTED));
-            if (to >= 0 && to != 1)
-              views[to].setColorFilter((int) argb.evaluate(f, MUTED, GREEN));
+            if (from >= 0)
+              views[from].setColorFilter((int) argb.evaluate(f, WHITE, idleColors[from]));
+            if (to >= 0)
+              views[to].setColorFilter((int) argb.evaluate(f, idleColors[to], WHITE));
           });
       slide.start();
     }
